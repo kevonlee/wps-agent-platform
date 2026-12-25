@@ -1,0 +1,22 @@
+{
+  "name": "wps-agent-platform",
+  "private": true,
+  "version": "0.1.0",
+  "packageManager": "pnpm@11.7.0",
+  "scripts": {
+    "dev": "concurrently -k -n server,web -c cyan,magenta \"pnpm dev:server\" \"pnpm dev:web\"",
+    "dev:server": "pnpm --filter @wps-agent/server dev",
+    "dev:web": "pnpm --filter @wps-agent/web dev",
+    "build": "pnpm -r build",
+    "start": "pnpm --filter @wps-agent/server start",
+    "test": "pnpm --filter @wps-agent/server test",
+    "typecheck": "pnpm -r typecheck"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "concurrently": "^9.1.2",
+    "tsx": "^4.20.3",
+    "typescript": "^5.8.3",
+    "vitest": "^3.2.4"
+  }
+}
