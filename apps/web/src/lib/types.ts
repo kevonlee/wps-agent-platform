@@ -19,7 +19,29 @@ export interface DeploymentSummary {
   canary_release: ReleaseDetail | null;
   app: AppConfig | null;
   bot: BotConfig | null;
+  apps_count: number;
+  active_apps_count: number;
+  bots_count: number;
+  active_bots_count: number;
+  public_base_url: string;
+  bot_deployments: BotDeployment[];
   active_runs: number;
+}
+
+export interface BotDeployment {
+  bot_ref: string;
+  bot_id: string;
+  bot_name: string;
+  bot_status: string;
+  app_ref: string;
+  app_id: string | null;
+  app_name: string | null;
+  default_agent_id: string;
+  active_release_id: string | null;
+  canary_release_id: string | null;
+  canary_percent: number;
+  active_release_no: number | null;
+  active_agent_version_id: string | null;
 }
 
 export interface AppConfig {
@@ -32,18 +54,39 @@ export interface AppConfig {
   scopes: string[];
   status: string;
   etag: number;
+  created_at: string;
   updated_at: string;
+  secret_configured: boolean;
+  encrypt_key_configured: boolean;
+  secret_fingerprint: string | null;
+  encrypt_key_fingerprint: string | null;
+  bot: {
+    id: string;
+    bot_id: string;
+    default_agent_id: string;
+    default_agent_name: string | null;
+    visibility: string;
+    config: Record<string, unknown>;
+    config_version: number;
+    status: string;
+  } | null;
 }
 
 export interface BotConfig {
   id: string;
+  app_ref: string;
+  app_id: string | null;
+  app_name: string | null;
   bot_id: string;
   name: string;
   visibility: string;
   default_agent_id: string;
+  default_agent_name: string | null;
   config: Record<string, unknown>;
   config_version: number;
+  status: string;
   etag: number;
+  created_at: string;
   updated_at: string;
 }
 
@@ -54,6 +97,9 @@ export interface ToolDefinition {
   domain: string;
   risk: "read" | "write" | "high-risk";
   identity: "app" | "delegated";
+  auth_modes?: Array<"app" | "delegated">;
+  cli_name?: string;
+  cli_id?: string;
   parameters: Record<string, unknown>;
 }
 
@@ -92,15 +138,44 @@ export interface AgentDetail {
   catalog: {
     tools: ToolDefinition[];
     model_routes: Array<Record<string, unknown>>;
-    mcp_servers: Array<Record<string, unknown>>;
-    skills: Array<Record<string, unknown>>;
-    plugins: Array<Record<string, unknown>>;
+    mcp_servers: Array<{
+      id: string;
+      name: string;
+      version: string;
+      domains: string[];
+      status: string;
+      health: string;
+      tool_count: number;
+    }>;
+    skills: Array<{
+      id: string;
+      name: string;
+      version: string;
+      description: string;
+      review_status: string;
+      status: string;
+      runtime?: "prompt" | "python";
+      scripts?: string[];
+      scripts_count?: number;
+      requirements?: string[];
+    }>;
+    plugins: Array<{
+      id: string;
+      name: string;
+      version: string;
+      description: string;
+      trust_level: string;
+      status: string;
+    }>;
   };
 }
 
 export interface ReleaseDetail {
   id: string;
   release_no: number;
+  app_ref: string | null;
+  app_name: string | null;
+  app_id: string | null;
   status: string;
   rollout_percent: number;
   agent_version_id: string;
@@ -129,6 +204,9 @@ export interface ReleaseDetail {
 export interface ReleaseListItem {
   id: string;
   release_no: number;
+  app_ref: string | null;
+  app_name: string | null;
+  app_id: string | null;
   status: string;
   rollout_percent: number;
   agent_version_id: string;
@@ -180,6 +258,13 @@ export interface SkillPackage {
   scan_status: string;
   review_status: string;
   status: string;
+  runtime?: "prompt" | "python";
+  scripts?: string[];
+  requirements?: string[];
+  files?: Array<{ path: string; size: number; sha256: string }>;
+  instructions?: string;
+  instructions_chars?: number;
+  instructions_truncated?: boolean;
   created_by: string | null;
   reviewed_by: string | null;
   created_at: string;
@@ -208,6 +293,7 @@ export interface Conversation {
   chat_id: string;
   chat_type: string;
   user_id: string | null;
+  user_display_name?: string | null;
   scope: string;
   conversation_key: string;
   title: string;
@@ -232,6 +318,7 @@ export interface RunSummary {
   error_message: string | null;
   created_at: string;
   user_id?: string | null;
+  user_display_name?: string | null;
   chat_id?: string | null;
   chat_type?: string | null;
   title?: string | null;
@@ -262,6 +349,7 @@ export interface RunDetail {
     chat_id: string;
     chat_type: string;
     user_id: string | null;
+    user_display_name?: string | null;
     title: string;
   } | null;
   steps: Array<Record<string, unknown>>;
@@ -290,6 +378,7 @@ export interface Approval {
   trace_id?: string;
   conversation_id?: string;
   user_id?: string | null;
+  user_display_name?: string | null;
   conversation_title?: string | null;
 }
 
@@ -379,6 +468,8 @@ export interface ModelRoute {
   fallbacks: unknown[];
   limits: Record<string, unknown>;
   dlp_policy: Record<string, unknown>;
+  has_api_key?: boolean;
+  api_key_fingerprint?: string;
   status: string;
   created_at: string;
   used_by_releases?: number;

@@ -1,0 +1,145 @@
+services:
+  postgres:
+    image: ${REGISTRY:-docker.1ms.run}/library/postgres:16-alpine
+    container_name: wps-agent-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-wps}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-wps_dev_password}
+      POSTGRES_DB: ${POSTGRES_DB:-wps_agent}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-wps} -d ${POSTGRES_DB:-wps_agent}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  redis:
+    image: ${REGISTRY:-docker.1ms.run}/library/redis:7-alpine
+    container_name: wps-agent-redis
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  redpanda:
+    image: ${REGISTRY:-docker.1ms.run}/redpandadata/redpanda:v24.3.1
+    container_name: wps-agent-kafka
+    command:
+      - redpanda
+      - start
+      - --overprovisioned
+      - --smp
+      - "1"
+      - --memory
+      - "1G"
+      - --reserve-memory
+      - "0M"
+      - --node-id
+      - "0"
+      - --check=false
+      - --kafka-addr
+      - PLAINTEXT://0.0.0.0:29092,EXTERNAL://0.0.0.0:9092
+      - --advertise-kafka-addr
+      - PLAINTEXT://redpanda:29092,EXTERNAL://127.0.0.1:9092
+      - --rpc-addr
+      - 0.0.0.0:33145
+      - --advertise-rpc-addr
+      - redpanda:33145
+    ports:
+      - "${KAFKA_PORT:-9092}:9092"
+      - "${KAFKA_ADMIN_PORT:-9644}:9644"
+    volumes:
+      - redpanda-data:/var/lib/redpanda/data
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health | grep -q 'Healthy:.*true'"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  rustfs:
+    image: ${REGISTRY:-docker.1ms.run}/rustfs/rustfs:1.0.0
+    container_name: wps-agent-object-storage
+    command: ["/data"]
+    environment:
+      RUSTFS_ADDRESS: ":9000"
+      RUSTFS_ACCESS_KEY: ${S3_ACCESS_KEY:-minioadmin}
+      RUSTFS_SECRET_KEY: ${S3_SECRET_KEY:-minioadmin123}
+      RUSTFS_CONSOLE_ENABLE: "true"
+      RUSTFS_CONSOLE_ADDRESS: ":9001"
+      RUSTFS_REGION: ${S3_REGION:-us-east-1}
+    ports:
+      - "${S3_PORT:-9000}:9000"
+      - "${S3_CONSOLE_PORT:-9001}:9001"
+    volumes:
+      - rustfs-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 9000"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  skill-runner:
+    image: ${SKILL_PYTHON_IMAGE:-python:3.12-slim}
+    container_name: wps-agent-skill-runner
+    user: "65534:65534"
+    command: ["python3", "/app/runner.py"]
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+      SKILL_CACHE_ROOT: /skill-cache
+      SKILL_RUNNER_MAX_WORKERS: ${SKILL_RUNNER_MAX_WORKERS:-16}
+      SKILL_RUNNER_DEFAULT_TIMEOUT_MS: ${SKILL_RUNNER_TIMEOUT_MS:-15000}
+      SKILL_RUNNER_MAX_TIMEOUT_MS: ${SKILL_RUNNER_MAX_TIMEOUT_MS:-60000}
+      SKILL_RUNNER_PORT: "8130"
+      SKILL_RUNNER_TOKEN: ${SKILL_RUNNER_TOKEN:-}
+    volumes:
+      - ./skill-runner:/app:ro
+      - ../apps/server/data/skill-cache:/skill-cache:ro
+    ports:
+      - "${SKILL_RUNNER_PORT:-8130}:8130"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    mem_limit: 2g
+    cpus: 2
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8130/healthz', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  vault:
+    image: ${REGISTRY:-docker.1ms.run}/openbao/openbao:2.2.0
+    container_name: wps-agent-vault
+    cap_add:
+      - IPC_LOCK
+    environment:
+      BAO_DEV_ROOT_TOKEN_ID: ${VAULT_TOKEN:-root}
+      VAULT_DEV_ROOT_TOKEN_ID: ${VAULT_TOKEN:-root}
+    command: ["server", "-dev", "-dev-root-token-id=${VAULT_TOKEN:-root}", "-dev-listen-address=0.0.0.0:8200"]
+    ports:
+      - "${VAULT_PORT:-8200}:8200"
+    healthcheck:
+      test: ["CMD-SHELL", "BAO_ADDR=http://127.0.0.1:8200 bao status >/dev/null 2>&1 || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+volumes:
+  postgres-data:
+  redis-data:
+  redpanda-data:
+  rustfs-data:

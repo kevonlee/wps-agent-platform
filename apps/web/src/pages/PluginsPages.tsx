@@ -40,7 +40,8 @@ import {
   useToast,
 } from "../components/ui";
 
-const DOMAIN_OPTIONS = ["calendar", "drive", "mail", "im", "airpage"];
+const DOMAIN_OPTIONS = ["calendar", "drive", "im", "mail", "user", "dbsheet", "meeting", "airpage", "airsheet"];
+const DOMAIN_ORDER: Record<string, number> = { calendar: 0, drive: 1, im: 2, mail: 3, user: 4, dbsheet: 5, meeting: 6, airpage: 7, airsheet: 8 };
 
 export function McpPage() {
   const auth = useAuth();
@@ -90,13 +91,19 @@ export function McpPage() {
 
   if (query.isLoading) return <LoadingState rows={4} />;
   if (query.isError) return <ErrorState message={getErrorMessage(query.error)} onRetry={() => void query.refetch()} />;
+  const servers = [...(query.data?.items ?? [])].sort((left, right) => {
+    const rank = (domains: string[]) => Math.min(...domains.map((domain) => DOMAIN_ORDER[domain] ?? 99));
+    return rank(left.domains) - rank(right.domains);
+  });
+  const domainCount = new Set(servers.flatMap((server) => server.domains)).size;
+  const toolCount = new Set(servers.flatMap((server) => server.tools_snapshot.map((tool) => tool.name))).size;
 
   return (
     <div className="stack">
       <PageHeader
         eyebrow="Hot-pluggable capabilities"
         title="MCP 服务"
-        subtitle="注册、校验、启停 wps365-cli MCP 服务。新 run 使用新配置版本；活跃 run 固定旧版本，紧急停用会立即影响后续工具调用。"
+        subtitle="注册、校验、启停 wps365-cli MCP 服务，覆盖日历、IM、用户、邮箱、云文档、多维表格、会议、智能文档、智能表格 9 个业务域。新 run 使用新配置版本；活跃 run 固定旧版本，紧急停用会立即影响后续工具调用。"
         actions={(
           <>
             <Button onClick={() => { void query.refetch(); }}><RefreshCw size={14} />刷新</Button>
@@ -105,8 +112,14 @@ export function McpPage() {
         )}
       />
 
-      <div className="grid-2">
-        {(query.data?.items ?? []).map((server) => (
+      {servers.length ? (
+        <div className="alert alert-info">
+          <Plug size={16} />
+          <span>已接入 <b>{servers.length}</b> 个 MCP 服务 · <b>{domainCount}</b> 个业务域 · <b>{toolCount}</b> 个工具（来自 <code>wps365-cli mcp tools</code> 精装目录）</span>
+        </div>
+      ) : null}
+      <div className="mcp-grid">
+        {servers.map((server) => (
           <Card key={server.id} className="card-pad">
             <div className="row-between" style={{ alignItems: "flex-start" }}>
               <div className="row" style={{ alignItems: "flex-start", gap: 12 }}>
@@ -153,7 +166,7 @@ export function McpPage() {
       <Modal
         open={createOpen}
         title="注册 MCP 服务"
-        subtitle="本地模式使用工具目录生成 tools_snapshot；真实环境由 MCP Gateway 连接 wps365-cli"
+        subtitle="按业务域从 wps365-cli 精装目录生成完整 tools_snapshot（9 个域共 120 个工具）；校验时会实时调用 wps365-cli tools/list 对比差异"
         onClose={() => setCreateOpen(false)}
         footer={<><Button onClick={() => setCreateOpen(false)}>取消</Button><Button variant="primary" loading={createServer.isPending} disabled={!name.trim() || domains.length === 0} onClick={() => createServer.mutate()}>注册</Button></>}
       >
@@ -163,7 +176,7 @@ export function McpPage() {
           <Field label="Transport"><Select value={transport} onChange={(event) => setTransport(event.target.value)}><option value="stdio">stdio</option><option value="http">http</option></Select></Field>
           <Field label="Exposure"><Select value={exposure} onChange={(event) => setExposure(event.target.value)}><option value="deferred">deferred</option><option value="direct">direct</option><option value="codemode">codemode</option></Select></Field>
         </div>
-        <Field label="业务域" hint="按业务域裁剪 wps365-cli MCP 工具；逗号或勾选均可。">
+        <Field label="业务域" hint="按业务域裁剪 wps365-cli MCP 工具；9 个业务域共 120 个精装命令。">
           <div className="row">
             {DOMAIN_OPTIONS.map((domain) => {
               const checked = domains.includes(domain);
@@ -246,7 +259,7 @@ export function McpDetailPage() {
                       <td><div className="cell-main">{tool.label}</div><div className="cell-sub mono">{tool.name}</div></td>
                       <td><Badge tone="purple">{tool.domain}</Badge></td>
                       <td><RiskBadge risk={tool.risk} /></td>
-                      <td><Badge tone={tool.identity === "delegated" ? "warning" : "muted"}>{tool.identity}</Badge></td>
+                      <td><Badge tone={tool.auth_modes?.length === 2 ? "info" : tool.identity === "delegated" ? "warning" : "muted"}>{tool.auth_modes?.length === 2 ? "app / delegated" : tool.identity}</Badge></td>
                       <td className="small muted">{tool.description}</td>
                     </tr>
                   ))}
@@ -292,14 +305,30 @@ export function SkillsPage() {
   const [description, setDescription] = useState("");
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState("");
+  const [detailId, setDetailId] = useState("");
+  const detailQuery = useQuery({
+    queryKey: ["skill", detailId],
+    queryFn: () => api<SkillPackage>(`/api/v1/skills/${detailId}`),
+    enabled: Boolean(detailId),
+  });
 
   const invalidate = () => { void queryClient.invalidateQueries({ queryKey: ["skills"] }); void queryClient.invalidateQueries({ queryKey: ["agent", "agent_main"] }); };
 
   const runAction = async (id: string, action: "scan" | "approve" | "disable" | "enable") => {
     setActionError("");
     try {
-      await api(`/api/v1/skills/${id}/${action}`, { method: "POST" });
-      toast.push(`Skill 操作成功：${action}`, "success");
+      if (action === "scan") {
+        const result = await api<{ ok: boolean; checks: Array<{ name: string; ok: boolean; message: string }> }>(`/api/v1/skills/${id}/scan`, { method: "POST" });
+        if (!result.ok) {
+          const failed = result.checks.filter((check) => !check.ok).map((check) => check.message).join("；");
+          toast.push(`扫描未通过：${failed || "请查看 Skill 包"}` , "error");
+        } else {
+          toast.push("扫描通过，请继续审核", "success");
+        }
+      } else {
+        await api(`/api/v1/skills/${id}/${action}`, { method: "POST" });
+        toast.push(`Skill 操作成功：${action}`, "success");
+      }
       invalidate();
     } catch (error) {
       toast.push(getErrorMessage(error), "error");
@@ -333,7 +362,7 @@ export function SkillsPage() {
       <PageHeader
         eyebrow="Skill registry"
         title="Skill 包"
-        subtitle="上传、扫描、审核 Skill 包。只有审核通过且被配置发布引用的 Skill 会在运行时加载；Skill 只提供指令/资源，不绕过工具策略。"
+        subtitle="上传、扫描、审核 Skill 包。SKILL.md 指令注入系统提示词；Python 脚本在无网络沙箱容器中通过 skill_run 执行；所有 Skill 仍需审核与发布绑定。"
         actions={<Button variant="primary" disabled={!auth.can("plugin:manage")} onClick={() => { setUploadOpen(true); setActionError(""); }}><Upload size={14} />上传 Skill</Button>}
       />
       <Card className="card-pad">
@@ -343,7 +372,11 @@ export function SkillsPage() {
             <tbody>
               {(query.data?.items ?? []).map((skill) => (
                 <tr key={skill.id}>
-                  <td><div className="cell-main">{skill.name}</div><div className="cell-sub">v{skill.version} · {skill.description}</div></td>
+                  <td>
+                    <div className="cell-main">{skill.name} <Badge tone={skill.runtime === "python" ? "info" : "muted"}>{skill.runtime === "python" ? `Python · ${skill.scripts?.length ?? 0} 脚本` : "Prompt"}</Badge></div>
+                    <div className="cell-sub">v{skill.version} · {skill.description}</div>
+                    {skill.scripts?.length ? <div className="cell-sub mono">{skill.scripts.slice(0, 3).join("、")}{skill.scripts.length > 3 ? "…" : ""}</div> : null}
+                  </td>
                   <td><Badge tone={skill.status === "ENABLED" ? "success" : skill.status === "DISABLED" ? "danger" : "info"} dot>{SKILL_STATUS_LABELS[skill.status] ?? skill.status}</Badge></td>
                   <td>
                     <div className="row" style={{ gap: 4 }}>
@@ -355,6 +388,7 @@ export function SkillsPage() {
                   <td>{skill.used_by_releases ? <Badge tone="info">{skill.used_by_releases} 个 Active</Badge> : <span className="muted small">—</span>}</td>
                   <td>
                     <div className="cell-actions">
+                      <Button size="sm" onClick={() => setDetailId(skill.id)}><Eye size={13} />详情</Button>
                       {skill.scan_status !== "PASSED" && auth.can("plugin:manage") ? <Button size="sm" onClick={() => void runAction(skill.id, "scan")}><ShieldCheck size={13} />扫描</Button> : null}
                       {skill.review_status !== "APPROVED" && skill.scan_status === "PASSED" && auth.can("plugin:approve") ? <Button size="sm" variant="primary" onClick={() => void runAction(skill.id, "approve")}><CheckCircle2 size={13} />审核通过</Button> : null}
                       {skill.status === "ENABLED"
@@ -372,21 +406,69 @@ export function SkillsPage() {
       <Modal
         open={uploadOpen}
         title="上传 Skill 包"
-        subtitle="本地模式将文件存入 data/uploads；扫描和审核后可用于发布"
+        subtitle="上传 ZIP（包含 SKILL.md，Python 脚本放在 scripts/ 下）或单个 SKILL.md；扫描和审核后可用于发布"
         onClose={() => setUploadOpen(false)}
         footer={<><Button onClick={() => setUploadOpen(false)} disabled={busy}>取消</Button><Button variant="primary" loading={busy} disabled={!file || !name.trim() || !version.trim()} onClick={() => void submitUpload()}><CloudUpload size={14} />上传并登记</Button></>}
       >
         <div className="skill-dropzone">
           <Upload size={22} />
-          <div style={{ marginTop: 6 }}>{file ? `已选择：${file.name}（${fmtNumber(file.size)} bytes）` : "选择或拖拽 Skill 包（ZIP/文本，≤ 10MB）"}</div>
-          <input type="file" accept=".zip,.md,.txt,.json" onChange={(event) => setFile(event.target.files?.[0] ?? null)} />
+          <div style={{ marginTop: 6 }}>{file ? `已选择：${file.name}（${fmtNumber(file.size)} bytes）` : "选择或拖拽 Skill 包（ZIP 或 SKILL.md，≤ 10MB）"}</div>
+          <input type="file" accept=".zip,.md" onChange={(event) => setFile(event.target.files?.[0] ?? null)} />
         </div>
         <div className="grid-2">
           <Field label="名称" required><Input value={name} onChange={(event) => setName(event.target.value)} placeholder="例如 合同摘要" /></Field>
           <Field label="版本" required><Input value={version} onChange={(event) => setVersion(event.target.value)} /></Field>
         </div>
         <Field label="描述"><TextArea rows={2} value={description} onChange={(event) => setDescription(event.target.value)} placeholder="说明这个 Skill 做什么、依赖哪些工具" /></Field>
+        <div className="alert"><Package size={15} /><span>ZIP 需包含 <code>SKILL.md</code>（可选 YAML frontmatter）；Python 入口脚本放在 <code>scripts/*.py</code>，可选 <code>manifest.json</code> 声明 runtime/scripts/network。Python Runner 使用管理员维护的镜像，运行阶段不自动 pip 安装依赖；请将依赖预装到 <code>SKILL_PYTHON_IMAGE</code>。</span></div>
         {actionError ? <div className="inline-error">{actionError}</div> : null}
+      </Modal>
+
+      <Modal
+        open={Boolean(detailId)}
+        title={detailQuery.data ? `Skill 详情：${detailQuery.data.name}` : "Skill 详情"}
+        subtitle={detailQuery.data ? `v${detailQuery.data.version} · ${detailQuery.data.runtime === "python" ? "Python Runner" : "Prompt 指令型"}` : ""}
+        onClose={() => setDetailId("")}
+        footer={<Button onClick={() => setDetailId("")}>关闭</Button>}
+      >
+        {detailQuery.isLoading ? <LoadingState rows={3} /> : detailQuery.isError ? <ErrorState message={getErrorMessage(detailQuery.error)} /> : detailQuery.data ? (
+          <div className="stack">
+            <div className="row" style={{ flexWrap: "wrap" }}>
+              <Badge tone={detailQuery.data.runtime === "python" ? "info" : "muted"}>{detailQuery.data.runtime === "python" ? `Python · ${detailQuery.data.scripts?.length ?? 0} 脚本` : "Prompt"}</Badge>
+              <Badge tone={detailQuery.data.scan_status === "PASSED" ? "success" : detailQuery.data.scan_status === "FAILED" ? "danger" : "muted"}>scan {detailQuery.data.scan_status}</Badge>
+              <Badge tone={detailQuery.data.review_status === "APPROVED" ? "success" : "muted"}>{detailQuery.data.review_status}</Badge>
+              {detailQuery.data.manifest?.network === true ? <Badge tone="danger">network</Badge> : null}
+            </div>
+            <div>
+              <div className="muted small">描述</div>
+              <div>{detailQuery.data.description || "未填写描述"}</div>
+            </div>
+            {detailQuery.data.scripts?.length ? (
+              <div>
+                <div className="muted small">允许执行的 Python 脚本</div>
+                <div className="stack" style={{ gap: 4 }}>
+                  {detailQuery.data.scripts.map((script) => <div key={script} className="mono small">{script}</div>)}
+                </div>
+              </div>
+            ) : null}
+            {detailQuery.data.requirements?.length ? (
+              <div>
+                <div className="muted small">依赖声明（Runner 默认不联网安装）</div>
+                <div className="mono small">{detailQuery.data.requirements.join(", ")}</div>
+              </div>
+            ) : null}
+            <div>
+              <div className="muted small">SKILL.md 指令（{detailQuery.data.instructions_chars ?? detailQuery.data.instructions?.length ?? 0} 字符）</div>
+              <pre className="json-viewer" style={{ maxHeight: 260, overflow: "auto" }}>{detailQuery.data.instructions ?? ""}</pre>
+            </div>
+            <div>
+              <div className="muted small">包内文件（{detailQuery.data.files?.length ?? 0}）</div>
+              <div className="mono small" style={{ maxHeight: 130, overflow: "auto" }}>
+                {(detailQuery.data.files ?? []).map((file) => <div key={file.path}>{file.path} · {fmtNumber(file.size)} bytes</div>)}
+              </div>
+            </div>
+          </div>
+        ) : null}
       </Modal>
     </div>
   );

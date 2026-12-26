@@ -30,11 +30,11 @@ function permissionsForRole(role: string): Permission[] {
   return [];
 }
 
-export function createSession(userId: string): { id: string; csrfToken: string; expiresAt: string } {
+export async function createSession(userId: string): Promise<{ id: string; csrfToken: string; expiresAt: string }> {
   const id = newId("sess");
   const csrfToken = randomBytes(24).toString("hex");
   const expiresAt = new Date(Date.now() + env.sessionTtlMs).toISOString();
-  run("INSERT INTO sessions (id, user_id, csrf_token, expires_at, created_at) VALUES (?, ?, ?, ?, ?)", id, userId, csrfToken, expiresAt, now());
+  await run("INSERT INTO sessions (id, user_id, csrf_token, expires_at, created_at) VALUES (?, ?, ?, ?, ?)", id, userId, csrfToken, expiresAt, now());
   return { id, csrfToken, expiresAt };
 }
 
@@ -52,16 +52,16 @@ export function clearSessionCookie(reply: FastifyReply): void {
   reply.clearCookie("wp_session", { path: "/" });
 }
 
-export function loadAuth(request: FastifyRequest): AuthContext | null {
+export async function loadAuth(request: FastifyRequest): Promise<AuthContext | null> {
   const sessionId = request.cookies?.wp_session;
   if (!sessionId) return null;
-  const session = get<SessionRow>("SELECT id, user_id, csrf_token, expires_at FROM sessions WHERE id = ?", sessionId);
+  const session = await get<SessionRow>("SELECT id, user_id, csrf_token, expires_at FROM sessions WHERE id = ?", sessionId);
   if (!session) return null;
   if (session.expires_at <= now()) {
-    run("DELETE FROM sessions WHERE id = ?", session.id);
+    await run("DELETE FROM sessions WHERE id = ?", session.id);
     return null;
   }
-  const user = get<UserRow>("SELECT id, email, name, role, wps_user_id, password_hash, status FROM users WHERE id = ?", session.user_id);
+  const user = await get<UserRow>("SELECT id, email, name, role, wps_user_id, password_hash, status FROM users WHERE id = ?", session.user_id);
   if (!user || user.status !== "ACTIVE") return null;
   return {
     sessionId: session.id,
@@ -89,13 +89,13 @@ export function userView(auth: AuthContext): Record<string, unknown> {
   };
 }
 
-export function login(email: string, password: string): { auth: AuthContext; session: { id: string; csrfToken: string; expiresAt: string } } {
-  const user = get<UserRow>("SELECT * FROM users WHERE email = ?", email.trim().toLowerCase());
+export async function login(email: string, password: string): Promise<{ auth: AuthContext; session: { id: string; csrfToken: string; expiresAt: string } }> {
+  const user = await get<UserRow>("SELECT * FROM users WHERE email = ?", email.trim().toLowerCase());
   if (!user || user.status !== "ACTIVE" || !verifyPassword(password, user.password_hash)) {
     throw apiError(401, "INVALID_CREDENTIALS", "邮箱或密码不正确");
   }
-  const session = createSession(user.id);
-  run("UPDATE users SET last_login_at = ? WHERE id = ?", now(), user.id);
+  const session = await createSession(user.id);
+  await run("UPDATE users SET last_login_at = ? WHERE id = ?", now(), user.id);
   const auth: AuthContext = {
     sessionId: session.id,
     csrfToken: session.csrfToken,
@@ -108,7 +108,7 @@ export function login(email: string, password: string): { auth: AuthContext; ses
     },
     permissions: permissionsForRole(user.role),
   };
-  audit({
+  await audit({
     actorType: "console",
     actorId: user.id,
     action: "auth.login",
@@ -142,7 +142,7 @@ export function registerAuthHooks(app: FastifyInstance): void {
     if (request.url.startsWith("/api/v1/auth/login")) return;
     if (request.method === "OPTIONS") return;
 
-    const auth = loadAuth(request);
+    const auth = await loadAuth(request);
     if (!auth) {
       reply.code(401).send({ code: "UNAUTHENTICATED", message: "请先登录", trace_id: request._traceId });
       return;

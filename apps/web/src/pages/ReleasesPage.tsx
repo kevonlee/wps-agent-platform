@@ -74,7 +74,8 @@ export function ReleasesPage() {
     onError: (error) => toast.push(getErrorMessage(error), "error"),
   });
 
-  const currentActive = useMemo(() => releases.data?.items.find((release) => release.is_active), [releases.data]);
+  const activeReleases = useMemo(() => releases.data?.items.filter((release) => release.is_active) ?? [], [releases.data]);
+  const currentActive = activeReleases[0];
   const currentCanary = releases.data?.items.find((release) => release.is_canary);
   const pending = canaryMutation.isPending || activateMutation.isPending || rollbackMutation.isPending;
 
@@ -99,15 +100,15 @@ export function ReleasesPage() {
       <PageHeader
         eyebrow="Config releases"
         title="配置发布"
-        subtitle="以不可变 release 发布 Agent、工具策略、MCP/Skill 和 Bot 配置。支持灰度、激活和回滚；每个 run 固定创建时的 release。"
+        subtitle="以不可变 release 发布 Agent、工具策略、MCP/Skill 和绑定应用配置。每个应用（对应唯一应用机器人）独立维护 Active / Canary 指针；每个 run 固定创建时的 release。"
         actions={<Link to="/agents" className="btn btn-secondary btn-md"><ArrowUpRight size={14} />去 Agent Studio</Link>}
       />
 
       <div className="grid-3">
         <Card className="card-pad">
-          <div className="row-between"><span className="muted small">当前 Active</span><Badge tone="success" dot>生效中</Badge></div>
-          <div style={{ fontSize: 24, fontWeight: 750, marginTop: 8 }}>{currentActive ? `r${currentActive.release_no}` : "—"}</div>
-          <div className="muted small" style={{ marginTop: 5 }}>{currentActive ? `${currentActive.notes || "无发布说明"} · ${fmtDateShort(currentActive.activated_at)}` : "暂无激活版本"}</div>
+          <div className="row-between"><span className="muted small">当前 Active</span><Badge tone="success" dot>{activeReleases.length} 个生效</Badge></div>
+          <div style={{ fontSize: 24, fontWeight: 750, marginTop: 8 }}>{activeReleases.length > 1 ? `${activeReleases.length} 个应用` : currentActive ? `r${currentActive.release_no}` : "—"}</div>
+          <div className="muted small" style={{ marginTop: 5 }}>{activeReleases.length ? activeReleases.map((release) => `${release.app_name ?? release.app_id ?? "应用"}：r${release.release_no}`).join(" · ") : "暂无激活版本"}</div>
         </Card>
         <Card className="card-pad">
           <div className="row-between"><span className="muted small">当前灰度 Canary</span><Badge tone={currentCanary ? "warning" : "muted"} dot>{currentCanary ? "灰度中" : "未开启"}</Badge></div>
@@ -126,7 +127,7 @@ export function ReleasesPage() {
         <div className="table-wrap">
           <table className="data-table">
             <thead>
-              <tr><th>Release</th><th>状态</th><th>Agent 版本</th><th>资源</th><th>说明</th><th>创建时间</th><th style={{ textAlign: "right" }}>操作</th></tr>
+              <tr><th>Release</th><th>绑定应用</th><th>状态</th><th>Agent 版本</th><th>资源</th><th>说明</th><th>创建时间</th><th style={{ textAlign: "right" }}>操作</th></tr>
             </thead>
             <tbody>
               {(releases.data?.items ?? []).map((release) => {
@@ -137,6 +138,10 @@ export function ReleasesPage() {
                     <td>
                       <div className="cell-main">r{release.release_no}</div>
                       <div className="cell-sub mono">{release.content_hash.slice(0, 12)}…</div>
+                    </td>
+                    <td>
+                      <div className="cell-main">{release.app_name ?? release.app_id ?? "—"}</div>
+                      <div className="cell-sub mono">{release.app_id ?? ""}</div>
                     </td>
                     <td>
                       <div className="row" style={{ gap: 5 }}>
@@ -179,6 +184,7 @@ export function ReleasesPage() {
               <Badge tone={detail.data.is_active ? "success" : "muted"} dot>{detail.data.is_active ? "ACTIVE" : detail.data.status}</Badge>
               <Badge tone="muted">content {detail.data.content_hash.slice(0, 16)}…</Badge>
               <Badge tone="info">Agent v{detail.data.agent_version?.version ?? "?"}</Badge>
+              {detail.data.app_name ? <Badge tone="purple">应用 {detail.data.app_name}（{detail.data.app_id ?? ""}）</Badge> : null}
             </div>
             <div className="grid-2">
               <div>
@@ -250,6 +256,7 @@ export function ReleasesPage() {
               <TextArea rows={3} value={reason} onChange={(event) => setReason(event.target.value)} placeholder="说明发布/回滚原因，写入审计" />
             </Field>
             <div className="row">
+              <Badge tone="muted">应用 {action.release.app_name ?? action.release.app_id ?? "—"}</Badge>
               <Badge tone="muted">Agent {action.release.agent_version_id}</Badge>
               <Badge tone="muted">MCP {action.release.mcp_ids.length}</Badge>
               <Badge tone="muted">Skill {action.release.skill_ids.length}</Badge>

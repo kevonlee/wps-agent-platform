@@ -130,7 +130,7 @@ export function RuntimePage() {
           </>
         )}
       />
-      <div className="kpi-grid" style={{ gridTemplateColumns: "repeat(6, minmax(0, 1fr))" }}>
+      <div className="kpi-grid">
         <KpiCard label="回调 p99" value={`${fmtNumber(summary?.callback_p99_ms, 0)} ms`} hint="目标 < 1000ms" tone="info" icon={<Timer size={17} />} />
         <KpiCard label="活跃 Run" value={fmtNumber(summary?.active_runs)} hint="并发任务" tone="info" icon={<Activity size={17} />} />
         <KpiCard label="待审批" value={fmtNumber(summary?.pending_approvals)} hint="人工决策队列" tone={summary?.pending_approvals ? "warning" : "default"} />

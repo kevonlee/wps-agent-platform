@@ -9,7 +9,7 @@ export function registerAuthRoutes(app: FastifyInstance): void {
     const body = requireBody(request);
     const email = bodyString(body, "email");
     const password = bodyString(body, "password");
-    const result = login(email, password);
+    const result = await login(email, password);
     setSessionCookie(reply, result.session);
     return userView(result.auth);
   });
@@ -22,9 +22,9 @@ export function registerAuthRoutes(app: FastifyInstance): void {
   app.post("/api/v1/auth/logout", async (request, reply) => {
     const auth = requireAuth(request);
     const actor = actorFromRequest(request);
-    run("DELETE FROM sessions WHERE id = ?", auth.sessionId);
+    await run("DELETE FROM sessions WHERE id = ?", auth.sessionId);
     clearSessionCookie(reply);
-    audit({
+    await audit({
       actorType: "console",
       actorId: actor.id,
       action: "auth.logout",

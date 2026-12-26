@@ -42,7 +42,7 @@ const navGroups: Array<{ label: string; items: NavItem[] }> = [
   {
     label: "配置",
     items: [
-      { to: "/app", label: "应用与 Bot", icon: Settings2, permission: "app:read" },
+      { to: "/app", label: "应用与机器人", icon: Settings2, permission: "app:read" },
       { to: "/agents", label: "Agent Studio", icon: Bot, permission: "agent:read" },
       { to: "/releases", label: "配置发布", icon: GitBranch, permission: "release:read" },
       { to: "/plugins/mcp", label: "MCP 服务", icon: Plug, permission: "plugin:read" },
@@ -140,19 +140,18 @@ export function AppShell() {
           );
         })}
         <div className="sidebar-footer">
-          <div>单部署实例 · 单应用/Bot</div>
-          <div style={{ marginTop: 4 }}>v0.1 · local demo runtime</div>
+          <div>单部署实例 · 多应用（每应用 1 个机器人）</div>
+          <div style={{ marginTop: 4 }}>v0.2 · real runtime stack</div>
         </div>
       </aside>
 
       <div className="main-shell">
         <header className="topbar">
           <div className="topbar-left">
-            <div className="topbar-chip" title="当前部署标识">
+            <div className="topbar-chip" title="已配置的 WPS 应用数量（每个应用对应唯一应用机器人）">
               <span className="dot" />
-              <b>{deployment.data?.app?.app_id ?? "app_demo_wps"}</b>
-              <span className="muted">/</span>
-              <span>{deployment.data?.bot?.bot_id ?? "bot_demo_assistant"}</span>
+              <b>{deployment.data?.apps_count ?? 0} 应用</b>
+              <span className="muted">· 1 应用 = 1 机器人</span>
             </div>
             <div className="topbar-chip" title="当前激活的配置发布">
               Active <b>{activeRelease ? `r${activeRelease.release_no}` : "—"}</b>

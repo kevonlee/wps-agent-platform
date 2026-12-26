@@ -1,5 +1,5 @@
-import { newId, now, run } from "./db.js";
 import type { FastifyRequest } from "fastify";
+import { newId, now, run } from "./db.js";
 
 export interface AuditInput {
   actorType: "console" | "system" | "wps";
@@ -11,8 +11,8 @@ export interface AuditInput {
   detail?: unknown;
 }
 
-export function audit(input: AuditInput): void {
-  run(
+export async function audit(input: AuditInput): Promise<void> {
+  await run(
     `INSERT INTO audit_logs (id, actor_type, actor_id, action, resource_type, resource_id, trace_id, detail, created_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     newId("audit"),
@@ -34,15 +34,15 @@ export function actorFromRequest(request: FastifyRequest): { type: "console" | "
   return { type: "system", id: "system" };
 }
 
-export function auditRequest(
+export async function auditRequest(
   request: FastifyRequest,
   action: string,
   resourceType: string,
   resourceId: string,
   detail?: unknown,
-): void {
+): Promise<void> {
   const actor = actorFromRequest(request);
-  audit({
+  await audit({
     actorType: actor.type,
     actorId: actor.id,
     action,

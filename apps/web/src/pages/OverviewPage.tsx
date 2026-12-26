@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo } from "react";
 import { Link, useNavigate } from "react-router-dom";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Activity,
   AlertTriangle,
@@ -8,18 +8,16 @@ import {
   CheckCircle2,
   Clock3,
   Cpu,
-  MessageSquarePlus,
   PlayCircle,
-  Send,
   ShieldAlert,
   Timer,
 } from "lucide-react";
 import type { EChartsOption } from "echarts";
 import { api, getErrorMessage } from "../lib/api";
 import { useAuth } from "../lib/auth";
-import type { MetricsResponse, RuntimeOverview, SimulationResult } from "../lib/types";
+import type { MetricsResponse, RuntimeOverview } from "../lib/types";
 import { fmtDateShort, fmtNumber, fmtPercent, RUN_STATUS_LABELS, statusTone } from "../lib/format";
-import { Badge, Button, Card, ErrorState, Input, KpiCard, LoadingState, SectionTitle, StatusBadge, useToast } from "../components/ui";
+import { Badge, Card, ErrorState, KpiCard, LoadingState, PageHeader, SectionTitle, StatusBadge } from "../components/ui";
 import { Chart } from "../components/Chart";
 
 const CHART_COLORS = ["#2563eb", "#8b5cf6", "#0ea5e9", "#f59e0b", "#10b981", "#ef4444"];
@@ -53,10 +51,7 @@ function seriesOption(metrics: MetricsResponse | undefined, names: Array<{ key: 
 export function OverviewPage() {
   const auth = useAuth();
   const navigate = useNavigate();
-  const toast = useToast();
   const queryClient = useQueryClient();
-  const [message, setMessage] = useState("");
-  const [userId, setUserId] = useState("u_demo");
 
   const overview = useQuery({
     queryKey: ["runtime-overview"],
@@ -92,18 +87,6 @@ export function OverviewPage() {
     return () => source.close();
   }, [auth, queryClient]);
 
-  const simulate = useMutation({
-    mutationFn: () => api<SimulationResult>("/api/v1/dev/simulate-message", { method: "POST", body: { text: message.trim(), user_id: userId.trim() || "u_demo" } }),
-    onSuccess: (result) => {
-      setMessage("");
-      toast.push("模拟消息已提交，Agent 正在处理", "success");
-      void queryClient.invalidateQueries({ queryKey: ["runtime-overview"] });
-      void queryClient.invalidateQueries({ queryKey: ["runs"] });
-      if (result.run_id) navigate(`/runs/${result.run_id}`);
-    },
-    onError: (error) => toast.push(getErrorMessage(error), "error"),
-  });
-
   const summary = overview.data?.summary;
   const activeMetric = useMemo(() => seriesOption(metrics.data, [
     { key: "active_runs", label: "活跃 run", color: "#2563eb" },
@@ -119,17 +102,17 @@ export function OverviewPage() {
 
   return (
     <div className="stack">
-      <div className="row-between">
-        <div>
-          <div className="eyebrow">Operations snapshot</div>
-          <h1 style={{ margin: 0, fontSize: 25, letterSpacing: "-0.025em" }}>运行总览</h1>
-          <p className="muted" style={{ margin: "6px 0 0" }}>当前部署实例的 Agent 运行、审批、接入与服务健康状态。</p>
-        </div>
-        <div className="row">
-          <Badge tone="success" dot>实时连接</Badge>
-          <span className="muted small">自动刷新 · SSE 增量</span>
-        </div>
-      </div>
+      <PageHeader
+        eyebrow="Operations snapshot"
+        title="运行总览"
+        subtitle="当前部署实例的 Agent 运行、审批、接入与服务健康状态。"
+        actions={(
+          <div className="row">
+            <Badge tone="success" dot>实时连接</Badge>
+            <span className="muted small">自动刷新 · SSE 增量</span>
+          </div>
+        )}
+      />
 
       <div className="kpi-grid">
         <KpiCard label="活跃 Run" value={fmtNumber(summary?.active_runs)} hint="排队 / 运行 / 待审批" tone="info" icon={<Activity size={17} />} />
@@ -140,45 +123,61 @@ export function OverviewPage() {
         <KpiCard label="DLQ 待处理" value={fmtNumber(summary?.dlq_new)} hint="失败消息待人工确认" tone={summary?.dlq_new ? "danger" : "success"} icon={<AlertTriangle size={17} />} />
       </div>
 
-      <div className="dashboard-grid">
+      <div className="overview-chart-grid">
+        <Card className="chart-card">
+          <div className="chart-title"><h3>活跃 Run / 排队趋势</h3><span>近 24 小时 · 30 分钟粒度</span></div>
+          <Chart option={activeMetric} height={230} />
+        </Card>
+        <Card className="chart-card">
+          <div className="chart-title"><h3>WPS 回调与延迟</h3><span>QPS / p99（ms）</span></div>
+          <Chart option={callbackMetric} height={230} />
+        </Card>
+      </div>
+
+      <div className="grid-sidebar">
         <div className="stack">
-          <Card className="chart-card">
-            <div className="chart-title"><h3>活跃 Run / 排队趋势</h3><span>近 24 小时 · 30 分钟粒度</span></div>
-            <Chart option={activeMetric} height={230} />
+          <Card className="card-pad">
+            <SectionTitle title="待审批" subtitle="高风险/写操作需要人工批准" actions={<Link to="/approvals" className="small" style={{ color: "var(--primary)" }}>审批中心</Link>} />
+            {overview.data?.pending_approvals.length ? (
+              <div className="table-wrap">
+                <table className="data-table">
+                  <thead><tr><th>工具</th><th>会话</th><th>请求人</th><th>时间</th></tr></thead>
+                  <tbody>
+                    {overview.data.pending_approvals.map((approval) => (
+                      <tr key={String(approval.id)}>
+                        <td><div className="cell-main">{String(approval.tool_name)}</div><div className="cell-sub">风险：{String(approval.risk_level)}</div></td>
+                        <td>{String(approval.conversation_title ?? "—")}</td>
+                        <td>{approval.user_display_name ? <><div className="cell-main">{String(approval.user_display_name)}</div><div className="cell-sub mono">{String(approval.user_id ?? approval.requested_by ?? "")}</div></> : <span className="mono">{String(approval.requested_by ?? approval.user_id ?? "—")}</span>}</td>
+                        <td>{fmtDateShort(String(approval.created_at))}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : <div className="muted small">当前没有待审批任务。</div>}
           </Card>
-          <Card className="chart-card">
-            <div className="chart-title"><h3>WPS 回调与延迟</h3><span>QPS / p99（ms）</span></div>
-            <Chart option={callbackMetric} height={220} />
+
+          <Card className="card-pad">
+            <SectionTitle title="最近运行" actions={<Link to="/runs" className="small" style={{ color: "var(--primary)" }}>全部运行</Link>} />
+            <div className="table-wrap">
+              <table className="data-table">
+                <thead><tr><th>状态</th><th>用户</th><th>标题</th><th>时间</th></tr></thead>
+                <tbody>
+                  {(overview.data?.recent_runs ?? []).map((run) => (
+                    <tr key={String(run.id)} className="clickable-row" onClick={() => navigate(`/runs/${String(run.id)}`)}>
+                      <td><StatusBadge status={String(run.status)} label={String(run.status_label ?? RUN_STATUS_LABELS[String(run.status)] ?? run.status)} /></td>
+                      <td>{run.user_display_name ? <><div className="cell-main">{String(run.user_display_name)}</div><div className="cell-sub mono">{String(run.user_id ?? "")}</div></> : <span className="mono">{String(run.user_id ?? "—")}</span>}</td>
+                      <td>{String(run.title ?? "未命名会话")}</td>
+                      <td>{fmtDateShort(String(run.created_at))}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           </Card>
         </div>
 
-        <div className="stack">
-          <Card className="card-pad">
-            <SectionTitle
-              title="本地演示入口"
-              subtitle="无需真实 WPS 凭据，直接模拟一条机器人消息"
-            />
-            <div className="stack" style={{ gap: 10 }}>
-              <div className="row">
-                <Input value={userId} onChange={(event) => setUserId(event.target.value)} placeholder="用户 ID" style={{ width: 120 }} />
-                <Input
-                  value={message}
-                  onChange={(event) => setMessage(event.target.value)}
-                  placeholder="例如：帮我查一下今天的日程"
-                  onKeyDown={(event) => { if (event.key === "Enter" && message.trim()) simulate.mutate(); }}
-                />
-              </div>
-              <Button variant="primary" loading={simulate.isPending} disabled={!message.trim()} onClick={() => simulate.mutate()}>
-                <Send size={14} /> 发送模拟消息
-              </Button>
-              <div className="row small muted">
-                <button type="button" className="btn btn-ghost btn-sm" onClick={() => setMessage("帮我查一下今天的日程")}>查日程</button>
-                <button type="button" className="btn btn-ghost btn-sm" onClick={() => setMessage("帮我新建一个明天上午 10 点的产品评审会议日程")}>创建日程（触发审批）</button>
-                <button type="button" className="btn btn-ghost btn-sm" onClick={() => setMessage("查一下云文档里的产品规划")}>查云文档</button>
-              </div>
-            </div>
-          </Card>
-
+        <div className="stack overview-side">
           <Card className="card-pad">
             <SectionTitle title="当前配置发布" actions={<Link to="/releases" className="small" style={{ color: "var(--primary)" }}>查看发布 <ArrowRight size={12} style={{ verticalAlign: "middle" }} /></Link>} />
             {summary?.active_release ? (
@@ -200,66 +199,24 @@ export function OverviewPage() {
               </div>
             ) : <div className="muted">暂无配置发布</div>}
           </Card>
+
+          <Card className="card-pad">
+            <SectionTitle title="服务与依赖健康" actions={<Link to="/runtime" className="small" style={{ color: "var(--primary)" }}>查看负载</Link>} />
+            <div className="health-list">
+              {overview.data?.services.map((service) => (
+                <div className="health-item" key={service.name}>
+                  <span className={`health-dot ${service.status !== "healthy" ? "warning" : ""}`} />
+                  <div className="health-meta">
+                    <div className="health-name">{service.label}</div>
+                    <div className="health-sub">{service.load} · {service.detail}</div>
+                  </div>
+                  <span className="health-latency">{service.latency_ms} ms</span>
+                </div>
+              ))}
+            </div>
+          </Card>
         </div>
       </div>
-
-      <div className="grid-2">
-        <Card className="card-pad">
-          <SectionTitle title="待审批" subtitle="高风险/写操作需要人工批准" actions={<Link to="/approvals" className="small" style={{ color: "var(--primary)" }}>审批中心</Link>} />
-          {overview.data?.pending_approvals.length ? (
-            <div className="table-wrap">
-              <table className="data-table">
-                <thead><tr><th>工具</th><th>会话</th><th>请求人</th><th>时间</th></tr></thead>
-                <tbody>
-                  {overview.data.pending_approvals.map((approval) => (
-                    <tr key={String(approval.id)}>
-                      <td><div className="cell-main">{String(approval.tool_name)}</div><div className="cell-sub">风险：{String(approval.risk_level)}</div></td>
-                      <td>{String(approval.conversation_title ?? "—")}</td>
-                      <td className="mono">{String(approval.requested_by ?? "—")}</td>
-                      <td>{fmtDateShort(String(approval.created_at))}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          ) : <div className="muted small">当前没有待审批任务。</div>}
-        </Card>
-
-        <Card className="card-pad">
-          <SectionTitle title="最近运行" actions={<Link to="/runs" className="small" style={{ color: "var(--primary)" }}>全部运行</Link>} />
-          <div className="table-wrap">
-            <table className="data-table">
-              <thead><tr><th>状态</th><th>用户</th><th>标题</th><th>时间</th></tr></thead>
-              <tbody>
-                {(overview.data?.recent_runs ?? []).map((run) => (
-                  <tr key={String(run.id)} className="clickable-row" onClick={() => navigate(`/runs/${String(run.id)}`)}>
-                    <td><StatusBadge status={String(run.status)} label={String(run.status_label ?? RUN_STATUS_LABELS[String(run.status)] ?? run.status)} /></td>
-                    <td className="mono">{String(run.user_id ?? "—")}</td>
-                    <td>{String(run.title ?? "未命名会话")}</td>
-                    <td>{fmtDateShort(String(run.created_at))}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </Card>
-      </div>
-
-      <Card className="card-pad">
-        <SectionTitle title="服务与依赖健康" actions={<Link to="/runtime" className="small" style={{ color: "var(--primary)" }}>查看负载</Link>} />
-        <div className="health-list">
-          {overview.data?.services.map((service) => (
-            <div className="health-item" key={service.name}>
-              <span className={`health-dot ${service.status !== "healthy" ? "warning" : ""}`} />
-              <div className="health-meta">
-                <div className="health-name">{service.label}</div>
-                <div className="health-sub">{service.load} · {service.detail}</div>
-              </div>
-              <span className="health-latency">{service.latency_ms} ms</span>
-            </div>
-          ))}
-        </div>
-      </Card>
     </div>
   );
 }

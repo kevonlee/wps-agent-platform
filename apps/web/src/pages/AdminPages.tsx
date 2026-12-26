@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { CheckCircle2, KeyRound, Plus, RefreshCw, Save, ShieldCheck, SlidersHorizontal, TestTube2, Users } from "lucide-react";
+import { CheckCircle2, KeyRound, Pencil, Plus, Power, RefreshCw, Save, ShieldCheck, SlidersHorizontal, TestTube2, Trash2, Users } from "lucide-react";
 import { api, getErrorMessage } from "../lib/api";
 import { useAuth } from "../lib/auth";
 import type { AdminUser, FeatureSwitch, ModelRoute, Quota, SecretMeta } from "../lib/types";
@@ -25,6 +25,90 @@ import {
   useToast,
 } from "../components/ui";
 
+interface RouteFormState {
+  name: string;
+  provider: string;
+  model: string;
+  base_url: string;
+  status: string;
+  fallbacks: string;
+  max_tokens: string;
+  timeout_ms: string;
+  max_concurrency: string;
+  context_window: string;
+  api_key: string;
+  clear_api_key: boolean;
+}
+
+function emptyRouteForm(): RouteFormState {
+  return {
+    name: "",
+    provider: "openai-compatible",
+    model: "",
+    base_url: "",
+    status: "ACTIVE",
+    fallbacks: "[]",
+    max_tokens: "32768",
+    timeout_ms: "60000",
+    max_concurrency: "20",
+    context_window: "",
+    api_key: "",
+    clear_api_key: false,
+  };
+}
+
+function numberText(value: unknown, fallback: string): string {
+  return typeof value === "number" && Number.isFinite(value) ? String(value) : fallback;
+}
+
+function routeFormFrom(route: ModelRoute): RouteFormState {
+  const limits = route.limits ?? {};
+  return {
+    name: route.name,
+    provider: route.provider,
+    model: route.model,
+    base_url: route.base_url ?? "",
+    status: route.status,
+    fallbacks: JSON.stringify(route.fallbacks ?? [], null, 2),
+    max_tokens: numberText(limits.max_tokens, "32768"),
+    timeout_ms: numberText(limits.timeout_ms, "60000"),
+    max_concurrency: numberText(limits.max_concurrency, "20"),
+    context_window: typeof limits.context_window === "number" ? String(limits.context_window) : "",
+    api_key: "",
+    clear_api_key: false,
+  };
+}
+
+function parseRouteLimits(form: RouteFormState): Record<string, number> {
+  const limits: Record<string, number> = {};
+  for (const key of ["max_tokens", "timeout_ms", "max_concurrency"] as const) {
+    const raw = form[key].trim();
+    const value = Number(raw);
+    if (!raw || !Number.isFinite(value) || !Number.isInteger(value)) throw new Error(`${key} 必须是整数`);
+    limits[key] = value;
+  }
+  const contextWindow = form.context_window.trim();
+  if (contextWindow) {
+    const value = Number(contextWindow);
+    if (!Number.isFinite(value) || !Number.isInteger(value)) throw new Error("context_window 必须是整数");
+    limits.context_window = value;
+  }
+  return limits;
+}
+
+function parseRouteFallbacks(raw: string): unknown[] {
+  const text = raw.trim();
+  if (!text) return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new Error("Fallback 必须是合法 JSON 数组");
+  }
+  if (!Array.isArray(parsed)) throw new Error("Fallback 必须是 JSON 数组");
+  return parsed;
+}
+
 export function ModelsPage() {
   const auth = useAuth();
   const toast = useToast();
@@ -32,10 +116,9 @@ export function ModelsPage() {
   const routes = useQuery({ queryKey: ["model-routes"], queryFn: () => api<{ items: ModelRoute[]; providers: Array<Record<string, unknown>> }>("/api/v1/model-routes"), enabled: auth.can("model:read") });
   const quotas = useQuery({ queryKey: ["quotas"], queryFn: () => api<{ items: Quota[] }>("/api/v1/quotas"), enabled: auth.can("model:read") });
   const [routeOpen, setRouteOpen] = useState(false);
-  const [name, setName] = useState("");
-  const [provider, setProvider] = useState("faux");
-  const [model, setModel] = useState("pi-demo");
-  const [baseUrl, setBaseUrl] = useState("");
+  const [editingRoute, setEditingRoute] = useState<ModelRoute | null>(null);
+  const [routeForm, setRouteForm] = useState<RouteFormState>(emptyRouteForm());
+  const [deleteTarget, setDeleteTarget] = useState<ModelRoute | null>(null);
   const [quotaDraft, setQuotaDraft] = useState<Record<string, number>>({});
 
   useEffect(() => {
@@ -45,14 +128,70 @@ export function ModelsPage() {
     setQuotaDraft(draft);
   }, [quotas.data]);
 
-  const createRoute = useMutation({
-    mutationFn: () => api("/api/v1/model-routes", { method: "POST", body: { name, provider, model, base_url: baseUrl, status: "ACTIVE" } }),
-    onSuccess: () => { toast.push("模型路由已创建", "success"); setRouteOpen(false); setName(""); void queryClient.invalidateQueries({ queryKey: ["model-routes"] }); },
+  function updateRouteForm<K extends keyof RouteFormState>(key: K, value: RouteFormState[K]): void {
+    setRouteForm((current) => ({ ...current, [key]: value }));
+  }
+
+  function openCreateRoute(): void {
+    setEditingRoute(null);
+    setRouteForm(emptyRouteForm());
+    setRouteOpen(true);
+  }
+
+  function openEditRoute(route: ModelRoute): void {
+    setEditingRoute(route);
+    setRouteForm(routeFormFrom(route));
+    setRouteOpen(true);
+  }
+
+  function routePayload(): Record<string, unknown> {
+    if (!routeForm.name.trim() || !routeForm.provider.trim() || !routeForm.model.trim()) {
+      throw new Error("路由名称、Provider 和模型必填");
+    }
+    const payload: Record<string, unknown> = {
+      name: routeForm.name.trim(),
+      provider: routeForm.provider.trim(),
+      model: routeForm.model.trim(),
+      base_url: routeForm.base_url.trim(),
+      status: routeForm.status,
+      fallbacks: parseRouteFallbacks(routeForm.fallbacks),
+      limits: parseRouteLimits(routeForm),
+    };
+    if (routeForm.api_key.trim()) payload.api_key = routeForm.api_key.trim();
+    if (routeForm.clear_api_key) payload.clear_api_key = true;
+    return payload;
+  }
+
+  const saveRoute = useMutation({
+    mutationFn: () => api(editingRoute ? `/api/v1/model-routes/${editingRoute.id}` : "/api/v1/model-routes", {
+      method: editingRoute ? "PATCH" : "POST",
+      body: routePayload(),
+    }),
+    onSuccess: () => {
+      toast.push(editingRoute ? "模型路由已更新" : "模型路由已创建", "success");
+      setRouteOpen(false);
+      setEditingRoute(null);
+      void queryClient.invalidateQueries({ queryKey: ["model-routes"] });
+      void queryClient.invalidateQueries({ queryKey: ["agents"] });
+    },
     onError: (error) => toast.push(getErrorMessage(error), "error"),
   });
   const testRoute = useMutation({
     mutationFn: (id: string) => api<{ ok: boolean; latency_ms: number }>(`/api/v1/model-routes/${id}/test`, { method: "POST" }),
     onSuccess: (data) => toast.push(`路由测试通过，延迟 ${data.latency_ms} ms`, "success"),
+    onError: (error) => toast.push(getErrorMessage(error), "error"),
+  });
+  const toggleRoute = useMutation({
+    mutationFn: (route: ModelRoute) => api(`/api/v1/model-routes/${route.id}`, {
+      method: "PATCH",
+      body: { status: route.status === "ACTIVE" ? "DISABLED" : "ACTIVE" },
+    }),
+    onSuccess: () => { toast.push("模型路由状态已更新", "success"); void queryClient.invalidateQueries({ queryKey: ["model-routes"] }); },
+    onError: (error) => toast.push(getErrorMessage(error), "error"),
+  });
+  const deleteRoute = useMutation({
+    mutationFn: (id: string) => api(`/api/v1/model-routes/${id}`, { method: "DELETE" }),
+    onSuccess: () => { toast.push("模型路由已删除", "success"); setDeleteTarget(null); void queryClient.invalidateQueries({ queryKey: ["model-routes"] }); },
     onError: (error) => toast.push(getErrorMessage(error), "error"),
   });
   const saveQuotas = useMutation({
@@ -72,11 +211,11 @@ export function ModelsPage() {
       <PageHeader
         eyebrow="Model gateway & quotas"
         title="模型与配额"
-        subtitle="模型路由、fallback、DLP 与配额。模型调用统一经内部 Model Gateway，供应商密钥只保存 KMS 引用。"
+        subtitle="维护模型路由、模型限额与全局/应用/用户配额。模型调用统一经内部 Model Gateway，供应商密钥只保存 KMS 引用。"
         actions={<Button onClick={() => { void routes.refetch(); void quotas.refetch(); }}><RefreshCw size={14} />刷新</Button>}
       />
       <Card className="card-pad">
-        <SectionTitle title="模型路由" subtitle="发布版本引用不可变路由；变更路由应创建新版本/新 release。" actions={auth.can("model:write") ? <Button variant="primary" size="sm" onClick={() => setRouteOpen(true)}><Plus size={13} />新增路由</Button> : null} />
+        <SectionTitle title="模型路由" subtitle="模型、Base URL 与限额（max_tokens / timeout_ms / max_concurrency）修改后立即生效；被 Release 引用的路由不能停用或删除。" actions={auth.can("model:write") ? <Button variant="primary" size="sm" onClick={openCreateRoute}><Plus size={13} />新增路由</Button> : null} />
         <div className="table-wrap">
           <table className="data-table">
             <thead><tr><th>路由</th><th>Provider / Model</th><th>Fallback</th><th>限额</th><th>引用</th><th>状态</th><th style={{ textAlign: "right" }}>操作</th></tr></thead>
@@ -84,12 +223,28 @@ export function ModelsPage() {
               {(routes.data?.items ?? []).map((route) => (
                 <tr key={route.id}>
                   <td><div className="cell-main">{route.name}</div><div className="cell-sub mono">{route.id} · v{route.version}</div></td>
-                  <td><div className="cell-main">{route.provider}</div><div className="cell-sub">{route.model}{route.base_url ? ` · ${route.base_url}` : ""}</div></td>
+                  <td><div className="cell-main">{route.provider}</div><div className="cell-sub">{route.model}{route.base_url ? ` · ${route.base_url}` : ""}</div><div className="cell-sub">{route.has_api_key ? `独立 API Key ${route.api_key_fingerprint ?? ""}` : "使用全局 API Key"}</div></td>
                   <td>{route.fallbacks.length ? route.fallbacks.map((item) => typeof item === "string" ? item : JSON.stringify(item)).join(", ") : <span className="muted">—</span>}</td>
-                  <td><code className="small">{JSON.stringify(route.limits)}</code></td>
+                  <td>
+                    <div className="cell-main small">max_tokens {String(route.limits.max_tokens ?? "—")}</div>
+                    <div className="cell-sub">timeout {String(route.limits.timeout_ms ?? "—")} ms · 并发 {String(route.limits.max_concurrency ?? "—")}{route.limits.context_window ? ` · 上下文 ${String(route.limits.context_window)}` : ""}</div>
+                  </td>
                   <td>{route.used_by_releases ? <Badge tone="info">{route.used_by_releases} 个 Active</Badge> : <span className="muted">—</span>}</td>
-                  <td><StatusBadge status={route.status} label={route.status === "ACTIVE" ? "可用" : route.status} /></td>
-                  <td><div className="cell-actions"><Button size="sm" loading={testRoute.isPending} onClick={() => testRoute.mutate(route.id)}><TestTube2 size={13} />测试</Button></div></td>
+                  <td><StatusBadge status={route.status} label={route.status === "ACTIVE" ? "启用" : route.status === "DISABLED" ? "停用" : route.status} /></td>
+                  <td>
+                    <div className="cell-actions">
+                      <Button size="sm" loading={testRoute.isPending && testRoute.variables === route.id} onClick={() => testRoute.mutate(route.id)}><TestTube2 size={13} />测试</Button>
+                      {auth.can("model:write") ? (
+                        <>
+                          <Button size="sm" onClick={() => openEditRoute(route)}><Pencil size={13} />编辑</Button>
+                          <Button size="sm" loading={toggleRoute.isPending && toggleRoute.variables?.id === route.id} onClick={() => toggleRoute.mutate(route)}>
+                            <Power size={13} />{route.status === "ACTIVE" ? "停用" : "启用"}
+                          </Button>
+                          <Button size="sm" variant="danger" onClick={() => setDeleteTarget(route)}><Trash2 size={13} />删除</Button>
+                        </>
+                      ) : null}
+                    </div>
+                  </td>
                 </tr>
               ))}
             </tbody>
@@ -127,14 +282,96 @@ export function ModelsPage() {
         </div>
       </Card>
 
-      <Modal open={routeOpen} title="新增模型路由" subtitle="本地模式支持 faux（Pi Demo Model）或 OpenAI-compatible 网关地址" onClose={() => setRouteOpen(false)} footer={<><Button onClick={() => setRouteOpen(false)}>取消</Button><Button variant="primary" loading={createRoute.isPending} disabled={!name.trim() || !provider.trim() || !model.trim()} onClick={() => createRoute.mutate()}>创建</Button></>}>
+      <Modal
+        open={routeOpen}
+        title={editingRoute ? "编辑模型路由" : "新增模型路由"}
+        subtitle="配置 OpenAI-compatible 模型网关、模型名与模型限额；保存后新的模型调用立即使用新配置"
+        width={760}
+        onClose={() => { setRouteOpen(false); setEditingRoute(null); }}
+        footer={(
+          <>
+            <Button onClick={() => { setRouteOpen(false); setEditingRoute(null); }}>取消</Button>
+            <Button variant="primary" loading={saveRoute.isPending} onClick={() => saveRoute.mutate()}>
+              <Save size={13} />{editingRoute ? "保存修改" : "创建"}
+            </Button>
+          </>
+        )}
+      >
         <div className="grid-2">
-          <Field label="路由名称" required><Input value={name} onChange={(event) => setName(event.target.value)} placeholder="例如 enterprise-route" /></Field>
-          <Field label="Provider" required><Select value={provider} onChange={(event) => { setProvider(event.target.value); if (event.target.value === "faux") { setModel("pi-demo"); setBaseUrl("local://faux"); } }}><option value="faux">faux</option><option value="openai-compatible">openai-compatible</option></Select></Field>
-          <Field label="模型" required><Input value={model} onChange={(event) => setModel(event.target.value)} /></Field>
-          <Field label="Base URL"><Input value={baseUrl} onChange={(event) => setBaseUrl(event.target.value)} placeholder="https://model-gateway.internal/v1" /></Field>
+          <Field label="路由名称" required><Input value={routeForm.name} onChange={(event) => updateRouteForm("name", event.target.value)} placeholder="例如 enterprise-route" /></Field>
+          <Field label="状态"><Select value={routeForm.status} onChange={(event) => updateRouteForm("status", event.target.value)}><option value="ACTIVE">启用</option><option value="DISABLED">停用</option></Select></Field>
+          <Field label="Provider" required><Select value={routeForm.provider} onChange={(event) => updateRouteForm("provider", event.target.value)}><option value="openai-compatible">openai-compatible</option></Select></Field>
+          <Field label="模型" required><Input value={routeForm.model} onChange={(event) => updateRouteForm("model", event.target.value)} placeholder="例如 deepseek-chat" /></Field>
+          <div style={{ gridColumn: "1 / -1" }}>
+            <Field label="Base URL" hint="留空则使用环境变量 MODEL_BASE_URL"><Input value={routeForm.base_url} onChange={(event) => updateRouteForm("base_url", event.target.value)} placeholder="https://model-gateway.internal/v1" /></Field>
+          </div>
+          <div style={{ gridColumn: "1 / -1" }}>
+            <Field
+              label="API Key"
+              hint={editingRoute?.has_api_key
+                ? `当前已保存 ${editingRoute.api_key_fingerprint ?? ""}；留空保持不变，输入新值则轮换`
+                : "留空则使用全局模型密钥（Vault: model_api_key / MODEL_API_KEY）；填写后仅保存到 Vault，并只展示指纹"}
+            >
+              <Input
+                type="password"
+                value={routeForm.api_key}
+                disabled={routeForm.clear_api_key}
+                onChange={(event) => updateRouteForm("api_key", event.target.value)}
+                placeholder={editingRoute?.has_api_key ? "输入新 API Key 进行轮换" : "sk-..."}
+                autoComplete="new-password"
+              />
+              {editingRoute?.has_api_key ? (
+                <label className="row small" style={{ gap: 6, marginTop: 6, cursor: "pointer" }}>
+                  <input
+                    type="checkbox"
+                    checked={routeForm.clear_api_key}
+                    onChange={(event) => {
+                      updateRouteForm("clear_api_key", event.target.checked);
+                      if (event.target.checked) updateRouteForm("api_key", "");
+                    }}
+                  />
+                  清除已保存的独立 API Key，回退全局密钥
+                </label>
+              ) : null}
+            </Field>
+          </div>
         </div>
+
+        <div className="eyebrow" style={{ marginTop: 6 }}>模型限额</div>
+        <div className="grid-3">
+          <Field label="max_tokens" required hint="单次最大输出 token，范围 256-524288">
+            <Input type="number" min={256} max={524288} value={routeForm.max_tokens} onChange={(event) => updateRouteForm("max_tokens", event.target.value)} />
+          </Field>
+          <Field label="timeout_ms" required hint="单次模型请求超时毫秒，1000-600000">
+            <Input type="number" min={1000} max={600000} value={routeForm.timeout_ms} onChange={(event) => updateRouteForm("timeout_ms", event.target.value)} />
+          </Field>
+          <Field label="max_concurrency" required hint="该路由允许的并发模型请求数，1-1000">
+            <Input type="number" min={1} max={1000} value={routeForm.max_concurrency} onChange={(event) => updateRouteForm("max_concurrency", event.target.value)} />
+          </Field>
+        </div>
+        <div className="grid-2">
+          <Field label="context_window" hint="可选，留空使用 MODEL_CONTEXT_WINDOW">
+            <Input type="number" min={1024} value={routeForm.context_window} onChange={(event) => updateRouteForm("context_window", event.target.value)} placeholder="例如 128000" />
+          </Field>
+          <Field label="Fallback" hint="JSON 数组，例如 [&quot;route_backup&quot;]">
+            <TextArea rows={3} value={routeForm.fallbacks} onChange={(event) => updateRouteForm("fallbacks", event.target.value)} />
+          </Field>
+        </div>
+        <p className="muted small" style={{ marginTop: 4 }}>
+          限额会用于真实模型请求：max_tokens 作为输出上限，timeout_ms 作为模型请求超时，max_concurrency 通过 Redis 做跨实例并发控制。被 Release 引用的路由不能停用或删除，但修改模型或限额会立即影响引用它的 Release。
+        </p>
       </Modal>
+
+      <ConfirmDialog
+        open={Boolean(deleteTarget)}
+        title="删除模型路由"
+        description={`确定删除模型路由「${deleteTarget?.name ?? ""}」？被 Release 引用的路由不能删除，只能停用。`}
+        confirmLabel="删除"
+        danger
+        loading={deleteRoute.isPending}
+        onClose={() => setDeleteTarget(null)}
+        onConfirm={() => { if (deleteTarget) deleteRoute.mutate(deleteTarget.id); }}
+      />
     </div>
   );
 }
@@ -190,7 +427,7 @@ export function SecurityPage() {
       />
       {tab === "users" ? (
         <Card className="card-pad">
-          <SectionTitle title="管理台用户" subtitle="本地演示账号；生产环境由 OIDC 组/角色映射替代。" />
+          <SectionTitle title="管理台用户" subtitle="本地账号；生产环境由 OIDC 组/角色映射替代。" />
           <div className="table-wrap">
             <table className="data-table">
               <thead><tr><th>用户</th><th>WPS 用户 ID</th><th>角色</th><th>最近登录</th><th>状态</th></tr></thead>

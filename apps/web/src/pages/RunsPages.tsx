@@ -9,18 +9,16 @@ import {
   ClipboardCheck,
   Clock3,
   Eye,
-  MessageSquare,
   PlayCircle,
   RefreshCw,
   RotateCcw,
-  Send,
   ShieldAlert,
   Terminal,
   XCircle,
 } from "lucide-react";
 import { api, getErrorMessage } from "../lib/api";
 import { useAuth } from "../lib/auth";
-import type { Approval, ApprovalListResponse, Conversation, RunDetail, RunSummary, SimulationResult } from "../lib/types";
+import type { Approval, ApprovalListResponse, Conversation, RunDetail, RunSummary } from "../lib/types";
 import { fmtDate, fmtDateShort, RUN_STATUS_LABELS, shortId, statusTone, truncate } from "../lib/format";
 import {
   Badge,
@@ -66,7 +64,7 @@ export function ConversationsPage() {
       />
       <Card className="card-pad">
         <div className="filter-bar">
-          <Field label="用户 ID"><Input value={userId} onChange={(event) => setUserId(event.target.value)} placeholder="例如 u_demo" /></Field>
+          <Field label="用户 ID"><Input value={userId} onChange={(event) => setUserId(event.target.value)} placeholder="按 WPS 用户 ID 筛选" /></Field>
           <Button onClick={() => void query.refetch()}>筛选</Button>
         </div>
         {query.isLoading ? <LoadingState rows={4} /> : query.isError ? <ErrorState message={getErrorMessage(query.error)} /> : (
@@ -77,7 +75,10 @@ export function ConversationsPage() {
                 {(query.data?.items ?? []).map((conversation) => (
                   <tr key={conversation.id} className="clickable-row" onClick={() => navigate(`/conversations/${conversation.id}`)}>
                     <td><div className="cell-main">{conversation.title || "未命名会话"}</div><div className="cell-sub mono">{shortId(conversation.id, 14)}</div></td>
-                    <td className="mono">{conversation.user_id ?? "—"}</td>
+                    <td>
+                      <div className="cell-main">{conversation.user_display_name || conversation.user_id || "—"}</div>
+                      {conversation.user_display_name && conversation.user_id ? <div className="cell-sub mono">{conversation.user_id}</div> : null}
+                    </td>
                     <td><Badge tone={conversation.chat_type === "group" ? "info" : "muted"}>{conversation.chat_type === "group" ? "群聊" : "单聊"}</Badge></td>
                     <td>{conversation.message_count ?? 0}</td>
                     <td>{conversation.latest_run_status ? <StatusBadge status={conversation.latest_run_status} label={RUN_STATUS_LABELS[conversation.latest_run_status] ?? conversation.latest_run_status} /> : <span className="muted">—</span>}</td>
@@ -87,7 +88,7 @@ export function ConversationsPage() {
                 ))}
               </tbody>
             </table>
-            {!query.data?.items.length ? <EmptyState title="暂无会话" description="发送一条模拟消息或等待 WPS 机器人回调。" /> : null}
+            {!query.data?.items.length ? <EmptyState title="暂无会话" description="等待 WPS 机器人回调后生成会话。" /> : null}
           </div>
         )}
       </Card>
@@ -111,7 +112,7 @@ export function ConversationDetailPage() {
       <PageHeader
         eyebrow="Conversation"
         title={data.conversation.title || "未命名会话"}
-        subtitle={`${data.conversation.chat_type === "group" ? "群聊" : "单聊"} · ${data.conversation.user_id ?? "shared"} · ${data.conversation.conversation_key}`}
+        subtitle={`${data.conversation.chat_type === "group" ? "群聊" : "单聊"} · ${data.conversation.user_display_name ? `${data.conversation.user_display_name} (${data.conversation.user_id ?? "shared"})` : data.conversation.user_id ?? "shared"} · ${data.conversation.conversation_key}`}
         actions={<Link to="/conversations" className="btn btn-secondary btn-md"><ArrowLeft size={14} />返回会话</Link>}
       />
       <div className="grid-sidebar">
@@ -121,7 +122,7 @@ export function ConversationDetailPage() {
             {data.messages.map((message) => (
               <div key={String(message.id)} className={`chat-bubble ${message.direction === "inbound" ? "chat-user" : "chat-assistant"}`}>
                 {String(message.content)}
-                <div className="chat-meta">{message.direction === "inbound" ? String(message.sender_user_id ?? "user") : "WPS 助手"} · {fmtDate(String(message.created_at))}</div>
+                <div className="chat-meta">{message.direction === "inbound" ? String(message.sender_display_name || message.sender_user_id || "user") : "WPS 助手"} · {fmtDate(String(message.created_at))}</div>
               </div>
             ))}
             {!data.messages.length ? <EmptyState title="暂无消息" /> : null}
@@ -147,6 +148,7 @@ export function ConversationDetailPage() {
             <SectionTitle title="会话元数据" />
             <dl className="key-value">
               <dt>Conversation ID</dt><dd className="mono">{data.conversation.id}</dd>
+              <dt>用户</dt><dd>{data.conversation.user_display_name ? <>{data.conversation.user_display_name} <span className="mono muted">{data.conversation.user_id}</span></> : <span className="mono">{data.conversation.user_id ?? "—"}</span>}</dd>
               <dt>App / Bot</dt><dd>{data.conversation.app_id} / {data.conversation.bot_id}</dd>
               <dt>Chat ID</dt><dd className="mono">{data.conversation.chat_id}</dd>
               <dt>Scope</dt><dd>{data.conversation.scope}</dd>
@@ -161,29 +163,14 @@ export function ConversationDetailPage() {
 
 export function RunsPage() {
   const auth = useAuth();
-  const toast = useToast();
   const navigate = useNavigate();
-  const queryClient = useQueryClient();
   const [searchParams] = useSearchParams();
   const [status, setStatus] = useState(searchParams.get("status") ?? "");
-  const [simulateOpen, setSimulateOpen] = useState(false);
-  const [simText, setSimText] = useState("帮我查一下今天的日程");
-  const [simUser, setSimUser] = useState("u_demo");
   const query = useQuery({
     queryKey: ["runs", status],
     queryFn: () => api<{ items: RunSummary[] }>(`/api/v1/runs${status ? `?status=${status}` : ""}`),
     enabled: auth.can("run:read"),
     refetchInterval: 5000,
-  });
-  const simulate = useMutation({
-    mutationFn: () => api<SimulationResult>("/api/v1/dev/simulate-message", { method: "POST", body: { text: simText.trim(), user_id: simUser.trim() || "u_demo" } }),
-    onSuccess: (result) => {
-      setSimulateOpen(false);
-      toast.push("消息已提交", "success");
-      void queryClient.invalidateQueries({ queryKey: ["runs"] });
-      if (result.run_id) navigate(`/runs/${result.run_id}`);
-    },
-    onError: (error) => toast.push(getErrorMessage(error), "error"),
   });
 
   return (
@@ -192,12 +179,7 @@ export function RunsPage() {
         eyebrow="Agent runs"
         title="运行记录"
         subtitle="查看每次 Agent 执行的状态、固定配置版本、工具调用、审批与错误；实时时间线通过 SSE 更新。"
-        actions={(
-          <>
-            <Button onClick={() => void query.refetch()}><RefreshCw size={14} />刷新</Button>
-            <Button variant="primary" onClick={() => setSimulateOpen(true)}><MessageSquare size={14} />模拟消息</Button>
-          </>
-        )}
+        actions={<Button onClick={() => void query.refetch()}><RefreshCw size={14} />刷新</Button>}
       />
       <Card className="card-pad">
         <div className="filter-bar">
@@ -218,7 +200,10 @@ export function RunsPage() {
                   return (
                     <tr key={run.id} className="clickable-row" onClick={() => navigate(`/runs/${run.id}`)}>
                       <td><StatusBadge status={run.status} label={run.status_label ?? RUN_STATUS_LABELS[run.status] ?? run.status} />{run.pending_approvals ? <div className="cell-sub" style={{ color: "var(--warning)" }}>{run.pending_approvals} 个待审批</div> : null}</td>
-                      <td><div className="cell-main">{run.user_id ?? "—"} · {run.title || "未命名会话"}</div><div className="cell-sub mono">{shortId(run.id, 16)}</div></td>
+                      <td>
+                        <div className="cell-main">{run.user_display_name || run.user_id || "—"} · {run.title || "未命名会话"}</div>
+                        <div className="cell-sub mono">{run.user_display_name && run.user_id ? `${run.user_id} · ` : ""}{shortId(run.id, 16)}</div>
+                      </td>
                       <td><div className="mono small">{shortId(run.config_release_id, 12)}</div><div className="cell-sub">Agent {shortId(run.agent_version_id, 12)}</div></td>
                       <td>{run.step_count ?? 0}</td>
                       <td>{duration !== null ? `${duration} ms` : "—"}</td>
@@ -229,29 +214,16 @@ export function RunsPage() {
                 })}
               </tbody>
             </table>
-            {!query.data?.items.length ? <EmptyState title="暂无运行记录" action={<Button variant="primary" onClick={() => setSimulateOpen(true)}>模拟一条消息</Button>} /> : null}
+            {!query.data?.items.length ? <EmptyState title="暂无运行记录" description="WPS 机器人回调或调试接口触发后显示运行记录。" /> : null}
           </div>
         )}
       </Card>
 
-      <Modal
-        open={simulateOpen}
-        title="模拟用户消息"
-        subtitle="本地演示入口：经入站、Outbox、Run 调度、Pi Agent 与工具执行完整链路"
-        onClose={() => setSimulateOpen(false)}
-        footer={<><Button onClick={() => setSimulateOpen(false)}>取消</Button><Button variant="primary" loading={simulate.isPending} disabled={!simText.trim()} onClick={() => simulate.mutate()}><Send size={14} />发送</Button></>}
-      >
-        <div className="grid-2">
-          <Field label="用户 ID"><Input value={simUser} onChange={(event) => setSimUser(event.target.value)} /></Field>
-          <Field label="示例"><Select value="" onChange={(event) => { if (event.target.value) setSimText(event.target.value); }}><option value="">选择示例</option><option value="帮我查一下今天的日程">查询今天日程</option><option value="帮我新建一个明天上午 10 点的产品评审会议日程">创建日程（审批）</option><option value="查一下云文档里的产品规划">查询云文档</option><option value="帮我查询收件箱邮件">查询邮件</option></Select></Field>
-        </div>
-        <Field label="消息文本" required><TextArea rows={3} value={simText} onChange={(event) => setSimText(event.target.value)} /></Field>
-      </Modal>
     </div>
   );
 }
 
-const RUN_EVENT_TYPES = ["state", "config", "tool_execution_start", "tool_execution_end", "assistant_message", "approval_requested", "approval_approved", "approval_rejected", "policy_denied", "input_queued"];
+const RUN_EVENT_TYPES = ["state", "config", "tool_execution_start", "tool_execution_end", "assistant_message", "approval_requested", "approval_approved", "approval_rejected", "policy_denied", "input_queued", "input_requested", "input_received"];
 
 export function RunDetailPage() {
   const { runId } = useParams<{ runId: string }>();
@@ -341,7 +313,7 @@ export function RunDetailPage() {
                 const payload = event.payload;
                 const status = typeof payload.status === "string" ? payload.status : undefined;
                 const tone = status ? runTone(status) : event.type.includes("approval") ? "warning" : event.type === "tool_execution_end" ? "success" : "info";
-                const title = event.type === "state" ? `状态：${String(payload.status ?? "")}` : event.type === "tool_execution_start" ? `调用工具：${String(payload.tool ?? "")}` : event.type === "tool_execution_end" ? `工具结果：${String(payload.tool ?? "")}` : event.type === "approval_requested" ? `等待审批：${String(payload.tool ?? "")}` : event.type === "assistant_message" ? "Agent 回复" : event.type === "config" ? `固定配置：r${String(payload.release_no ?? "")} / Agent ${String(payload.agent_version ?? "")}` : event.type;
+                const title = event.type === "state" ? `状态：${String(payload.status ?? "")}` : event.type === "tool_execution_start" ? `调用工具：${String(payload.tool ?? "")}` : event.type === "tool_execution_end" ? `工具结果：${String(payload.tool ?? "")}` : event.type === "approval_requested" ? `等待审批：${String(payload.tool ?? "")}` : event.type === "input_requested" ? "等待用户回复" : event.type === "input_received" ? "收到用户回复" : event.type === "assistant_message" ? "Agent 回复" : event.type === "config" ? `固定配置：r${String(payload.release_no ?? "")} / Agent ${String(payload.agent_version ?? "")}` : event.type;
                 return (
                   <div className="timeline-item" key={event.id}>
                     <div className={`timeline-dot ${tone}`}>{event.seq}</div>
@@ -351,6 +323,8 @@ export function RunDetailPage() {
                         {typeof payload.message === "string" ? <p>{payload.message}</p> : null}
                         {typeof payload.text === "string" ? <p>{payload.text}</p> : null}
                         {typeof payload.summary === "string" ? <p>{payload.summary}</p> : null}
+                        {typeof payload.question === "string" ? <p>{payload.question}</p> : null}
+                        {typeof payload.answer === "string" ? <p>用户回复：{payload.answer}</p> : null}
                         {payload.tool ? <div className="muted small" style={{ marginTop: 4 }}>{String(payload.tool)} {payload.risk ? `· 风险 ${String(payload.risk)}` : ""}{payload.approval_id ? ` · 审批 ${String(payload.approval_id)}` : ""}</div> : null}
                         {payload.tools ? <div className="muted small" style={{ marginTop: 4 }}>工具：{Array.isArray(payload.tools) ? payload.tools.join(", ") : ""}</div> : null}
                         {payload.approval_id && event.type === "approval_requested" ? <div style={{ marginTop: 6 }}><Link to="/approvals" className="small" style={{ color: "var(--primary)" }}>查看审批</Link></div> : null}
@@ -398,6 +372,7 @@ export function RunDetailPage() {
               <dt>耗时</dt><dd>{duration !== null ? `${duration} ms` : "—"}</dd>
               <dt>错误</dt><dd>{run.error_code ? <><Badge tone="danger">{run.error_code}</Badge> {run.error_message}</> : "—"}</dd>
               <dt>会话</dt><dd><Link to={`/conversations/${run.conversation_id}`} className="link">{data.conversation?.title ?? run.conversation_id}</Link></dd>
+              <dt>用户</dt><dd>{data.conversation?.user_display_name ? <>{data.conversation.user_display_name} <span className="mono muted">{data.conversation.user_id}</span></> : <span className="mono">{data.conversation?.user_id ?? "—"}</span>}</dd>
             </dl>
           </Card>
 
@@ -492,7 +467,7 @@ export function ApprovalsPage() {
       <PageHeader
         eyebrow="Human in the loop"
         title="审批中心"
-        subtitle="写操作、发送消息、删除/批量操作等需要真实用户审批。审批绑定工具、参数哈希、Agent 版本与 release，参数变化或过期自动失效。"
+        subtitle="写操作、发送消息、删除/批量操作需要真实用户确认：发起人可在 WPS 回复「批准」/「拒绝」，也可在此审批；管理员保留兜底审批权限。审批绑定参数哈希与 Release，过期自动失效。"
         actions={<Button onClick={() => void query.refetch()}><RefreshCw size={14} />刷新</Button>}
       />
       <Card className="card-pad">
@@ -515,14 +490,17 @@ export function ApprovalsPage() {
                 {(query.data?.items ?? []).map((approval) => (
                   <tr key={approval.id}>
                     <td><div className="cell-main">{approval.tool_name}</div><div className="cell-sub"><Badge tone={approval.risk_level === "high-risk" ? "danger" : "warning"}>{approval.risk_level}</Badge> <span className="mono">{approval.parameter_hash.slice(0, 12)}…</span></div></td>
-                    <td><div className="cell-main">{approval.user_id ?? approval.requested_by ?? "—"}</div><div className="cell-sub">{approval.conversation_title ?? approval.conversation_id ?? "—"}</div></td>
+                    <td>
+                      <div className="cell-main">{approval.user_display_name || approval.user_id || approval.requested_by || "—"}</div>
+                      <div className="cell-sub">{approval.conversation_title ?? approval.conversation_id ?? "—"}{approval.user_display_name && approval.user_id ? ` · ${approval.user_id}` : ""}</div>
+                    </td>
                     <td><code className="small">{truncate(JSON.stringify(approval.parameter_summary), 100)}</code></td>
                     <td>{fmtDate(approval.expires_at)}</td>
                     <td><Badge tone={approval.status === "PENDING" ? "warning" : approval.status === "APPROVED" ? "success" : "danger"} dot>{approval.status}</Badge></td>
                     <td>
                       <div className="cell-actions">
                         <Link to={`/runs/${approval.run_id}`} className="btn btn-secondary btn-sm"><Eye size={13} />Run</Link>
-                        {approval.status === "PENDING" && auth.can("approval:decide") ? (
+                        {approval.status === "PENDING" && (auth.can("approval:decide") || Boolean(auth.user?.wps_user_id && [approval.user_id, approval.requested_by].includes(auth.user.wps_user_id))) ? (
                           <>
                             <Button size="sm" variant="primary" onClick={() => openDecision(approval, "approve")}><CheckCircle2 size={13} />批准</Button>
                             <Button size="sm" variant="danger" onClick={() => openDecision(approval, "reject")}><XCircle size={13} />拒绝</Button>
@@ -534,7 +512,7 @@ export function ApprovalsPage() {
                 ))}
               </tbody>
             </table>
-            {!query.data?.items.length ? <EmptyState title={status === "PENDING" ? "当前没有待审批任务" : "暂无审批记录"} description="写操作发起后会出现在这里，并发送 WPS 卡片通知审批人。" /> : null}
+            {!query.data?.items.length ? <EmptyState title={status === "PENDING" ? "当前没有待审批任务" : "暂无审批记录"} description="写操作发起后会向发起人发送 WPS 确认消息；发起人可回复「批准」或「拒绝」。" /> : null}
           </div>
         )}
       </Card>

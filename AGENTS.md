@@ -2,17 +2,18 @@
 
 ## Project Overview
 
-`wps-agent-platform` is a pnpm monorepo containing a runnable enterprise WPS 365 Agent platform and the bundled `wps365-cli` artifact/docs. The platform is a **single deployment instance for one WPS app, one app Bot, and one primary Agent**; it intentionally has **no multi-tenancy**. Multiple Agents or Bots are handled by deploying independent instances.
+`wps-agent-platform` is a pnpm monorepo containing a runnable enterprise WPS 365 Agent platform and the bundled `wps365-cli` artifact/docs. The platform is a **single deployment instance that manages multiple WPS apps and multiple Agents**; it intentionally has **no multi-tenancy**. WPS matches one application robot per app: each app has exactly one implicit bot row (`bots.app_ref` is unique), and there is no separate Bot CRUD. Apps are maintained through the console/API and persisted in PostgreSQL with per-app Vault secret references; environment variables are bootstrap defaults only. Each app's implicit bot binds a default Agent and has its own active/canary release pointer (`bot_deployment_state`).
 
-Current implementation is a self-contained local demo:
-- Backend: Fastify + TypeScript + `node:sqlite`, with Pi Agent Core (`@earendil-works/pi-agent-core` / `@earendil-works/pi-ai`).
+Current implementation runs against real local middleware provisioned by `deploy/docker-compose.yml`:
+- Backend: Fastify + TypeScript + PostgreSQL (`pg`), Kafka/Redpanda (`kafkajs`), Redis (`ioredis`), S3-compatible RustFS (`@aws-sdk/client-s3`), OpenBao/Vault KV v2, with Pi Agent Core (`@earendil-works/pi-agent-core` / `@earendil-works/pi-ai`).
 - Frontend: React 19 + Vite + React Router + TanStack Query + ECharts.
-- Local adapters replace production PostgreSQL/Kafka/Redis/object storage/KMS/OIDC, and tool/model execution is mocked for offline development.
-- Production target designs live in `docs/enterprise-wps-agent-platform-*.md`; `README.md` maps local adapters to those designs.
+- Tool execution uses real `wps365-cli mcp serve` stdio JSON-RPC; model inference uses an OpenAI-compatible gateway (`MODEL_BASE_URL` / `MODEL_API_KEY` / `MODEL_NAME`). OIDC remains the main production gap.
+- Production target designs live in `docs/enterprise-wps-agent-platform-*.md`; `README.md` maps the running components to those designs.
 
 Non-negotiable product constraints:
-- **No tenancy model**: do not add `tenant_id`, tenant RLS, or in-instance multi-Agent routing. Scale by copying deployment instances.
+- **No tenancy model**: do not add `tenant_id`, tenant RLS, or tenant-scoped routing. Multiple apps share the instance, each with exactly one application robot; isolation is by `app_id` configuration, credentials, and per-app release state. Do not add hardcoded single-app checks (`apps.id = '1'`).
 - **Write tools require human approval**; never auto-execute or auto-retry writes. Approval is bound to run/tool/arguments; validate status and `parameter_hash` on resume.
+- **Inbound file messages are not dropped**: `messages` stores `attachments` JSON and inbound message `content` includes attachment summary/extracted text; cloud file extraction uses the app's Vault credentials.
 - **Config releases are immutable**; a run pins `config_release_id`. Lifecycle: `CANDIDATE -> CANARY -> ACTIVE -> ARCHIVED`.
 - **Never expose raw `wps365-cli api`** as an unrestricted model tool; use curated MCP tools with allowlists.
 - **Never return/log plaintext secrets or tokens**; store fingerprints/secret references only.
@@ -26,28 +27,32 @@ Bundled CLI facts: `./wps365-cli` is a macOS x86_64 prebuilt binary (CLI 0.3.6, 
 WPS webhook (event / callback / bot)
   -> apps/server/src/routes/webhooks.ts
   -> signature/KSO-1/sha256 verification + decrypt/normalize
-  -> ingestInboundEvent -> outbox_events
-  -> in-process Outbox relay (apps/server/src/events.ts)
-  -> wps.inbound.normalized -> handleNormalizedEvent
-  -> conversation/message/run -> agent.run.requested
-  -> executeRun -> Pi Agent Core + faux provider + catalog tools
+  -> ingestInboundEvent -> PostgreSQL inbound_events/outbox_events (+ RustFS raw archive)
+  -> Outbox relay (Redis leader lock) -> Kafka
+  -> wps.inbound.normalized consumer -> handleNormalizedEvent
+  -> conversation/message/run -> agent.run.requested -> Kafka
+  -> executeRun -> Pi Agent Core + OpenAI-compatible model gateway + wps365-cli MCP tools
   -> beforeToolCall policy/allowlist/approval
-  -> approval_resume or final answer -> wps.outbound.commands
-  -> mock outbound + REST/SSE console updates
+  -> approval_resume or final answer -> wps.outbound.commands -> Kafka
+  -> wps365-cli im_message_send outbound + REST/SSE console updates
 ```
 
 ### Backend
 
-- Entry `apps/server/src/index.ts`: `initSchema()` -> `seedDatabase()` -> Fastify plugins/parsers -> register route modules -> `initRuntime()` -> `startOutboxRelay()` -> optional static `apps/web/dist` serving.
+- Entry `apps/server/src/index.ts`: `initSecrets()` (OpenBao/Vault) -> `initSchema()` (PostgreSQL) -> `initRedis()` -> `initStorage()` -> Fastify plugins/parsers -> register route modules -> `initRuntime()` -> `initKafka()` -> `startKafkaConsumer()` -> `startOutboxRelay()` -> `seedDatabase()` -> optional static `apps/web/dist` serving.
 - Route modules in `apps/server/src/routes/`: each exports `register<Domain>Routes(app)` and is registered in `index.ts`.
-- `routes/webhooks.ts`: unauthenticated `/webhooks/wps/{challenge,event,callback,bot}`. Event path verifies HMAC, timestamp freshness, and AES-128-CBC decryption. Card path verifies KSO-1; bot path checks optional signature. All normalize to one event shape and enqueue.
-- `events.ts`: SQLite `outbox_events` plus in-process handlers; 350ms relay, batch 20, states `PENDING/SENDING/SENT/RETRY/DEAD` (3 attempts), `DEAD` creates `dlq_messages`. `processed_events` provides consumer idempotency. SSE subscriptions are in-memory by topic (`runtime`, `config`, `run:<id>`).
+- `routes/webhooks.ts`: unauthenticated `/webhooks/wps/{challenge,event,callback,bot}` plus per-app `/webhooks/wps/apps/:appId/{event,callback,bot}`. Resolves the app via route/body/signature match, uses that app's Vault `secret_ref` for HMAC verification and AES-256-CBC decryption, `encrypt_key_ref` for KSO-1, resolves the app's single implicit bot, and enqueues one normalized event shape.
+- `app-service.ts`: app CRUD with automatic 1:1 implicit bot creation/update, Vault secret refs/fingerprints, lifecycle/config guards, connection checks, per-app CLI credential context, and WPS app-profile sync (startup, create, secret rotation, `test-connection`; updates `apps.name` and the implicit bot name when WPS reports a different name). Public `/api/v1/bots` CRUD was removed.
+- `events.ts`: PostgreSQL `outbox_events` relayed to Kafka with Redis leader lock; batch 20, states `PENDING/SENDING/SENT/RETRY/DEAD` (3 attempts), `DEAD` creates `dlq_messages`. Kafka consumer dedupes via `processed_events`, retries handlers 3 times then DLQs. SSE subscriptions are in-memory by topic (`runtime`, `config`, `run:<id>`).
 - `agent-runtime.ts`: registers outbox handlers (`wps.inbound.normalized`, `agent.run.requested`, `agent.run.control`, `wps.outbound.commands`, `platform.config.changed`). Creates runs with a fixed release selected by conversation canary bucket, drives Pi `Agent`/`AgentTool`/`beforeToolCall`/`finishTurn`, persists steps/events, pauses writes for approval, and resumes with `pending_state`.
-- `release-service.ts`: creates immutable Agent versions/tool policies, validates, snapshots config, creates releases, handles canary/activate/rollback, and writes audit/outbox events.
-- `catalog.ts`: local `TOOL_CATALOG` (6 WPS-like mock tools) and `executeMockTool`; `canonicalJson`/`parameterHash` bind approvals to arguments.
-- `mcp-cli.ts`: optional real validation (`WPS_MCP_MODE=cli`) that spawns isolated `wps365-cli mcp serve --domains ...` and reads `initialize`/`tools/list`; does not execute real tools yet.
+- `release-service.ts`: creates/deletes Agents (`createAgent` auto-creates initial v1 with read-tool defaults; `deleteAgent` blocks agents bound to an app bot or with release/run history), creates immutable Agent versions/tool policies, validates, snapshots the release's App/Bot, creates releases targeted by `app_ref` (internally bound to the app's single bot), and maintains per-app `bot_deployment_state` for canary/activate/rollback; the global `deployment_state` mirrors the primary app for overview compatibility. Writes audit/outbox events.
+- `seed.ts` `syncDefaultMcpServers()`: idempotently upserts 9 domain-specific MCP servers (one per domain: `mcp_calendar` 25, `mcp_drive` 23, `mcp_im` 15, `mcp_mail` 8, `mcp_user` 5, `mcp_dbsheet` 14, `mcp_meeting` 13, `mcp_airpage` 9, `mcp_airsheet` 8 = 120 tools), refreshes snapshots on startup, and migrates legacy `mcp_core` bindings/releases to the split services.
+- `attachments.ts`: parses inbound WPS `message.content` file/image/audio/video metadata (notably `message.content.file.cloud {id, link_id, link_url}` and `rich_text.elements[].elements[].doc_content.file {id, link_id, link_url}` with `doc_content.text`), resolves cloud files via per-app `wps365-cli api get /v7/links/{link_id}/meta` then `/v7/drives/{drive_id}/files/{file_id}/meta` and `/content?format=markdown` (fallback `/download` saved to object storage), and builds the Agent prompt with attachment metadata/extracted text. `routes/webhooks.ts` extracts both `text_content.content` and `doc_content.text` from `rich_text` so document mentions are not dropped. Link resolution depends on WPS enterprise entitlement `interface_company_doc` (商业高级版/商业旗舰版), not OAuth scope; when unavailable the attachment keeps its `link_id`/`link_url` and the agent receives a clear entitlement error. Local images are metadata-only under the current text-only model route.
+- `catalog.ts`: dynamic catalog initialized from `wps365-cli mcp tools --json` (all 120 curated tools across 9 domains, plus 5 friendly aliases such as `wps_calendar_list`), risk/auth classification (app-only 12, delegated-only 13, dual 95), and `executeWpsTool`, which executes any native MCP tool via per-app `wps365-cli mcp serve` or compatibility paths; `canonicalJson`/`parameterHash` bind approvals to arguments.
+- `mcp-cli.ts`: persistent per-app `wps365-cli mcp serve --domains ...` sessions over stdio JSON-RPC; supports `tools/list`, `tools/call`, business `code` checks, timeout, and isolated config dir/token env using each app's App ID/Secret or injected token. Also runs `wps365-cli mcp tools --json` at startup to load the full curated catalog (120 tools / 9 domains) and fetches the current WPS application name via `wps365-cli api get /v7/developer/applications/current --token-type app` for profile sync.
 - `auth.ts`: `wp_session` cookie (httpOnly, 8h), CSRF check (`X-CSRF-Token`) for non-GET `/api/v1` requests, permission checks from `packages/contracts`. `requirePermission`, `auditRequest`, and `ApiError` are the standard guards.
-- `db.ts`: synchronous `node:sqlite` (`DatabaseSync`, WAL, FK), `all/get/run/transaction` helpers (`BEGIN IMMEDIATE`, non-nestable), `parseJson/json`, prefixed IDs. Schema uses `CREATE TABLE IF NOT EXISTS`; there are no migrations. Seed runs only when `users` is empty.
+- `db.ts`: async PostgreSQL pool + `AsyncLocalStorage` transaction client; `all/get/run/transaction` are Promise-based, accept SQLite-style `?` placeholders (auto-converted to `$n`), `parseJson/json`, prefixed IDs. Schema uses `CREATE TABLE IF NOT EXISTS` plus idempotent `MIGRATION_SQL` (drops old single-row constraints, adds bot/app refs and `bot_deployment_state`); `DB_RESET_ON_START=true` drops/recreates `public` for tests. Seed runs only when `users` is empty and uses env values only to bootstrap the initial app/bot.
+- `vault.ts`, `redis.ts`, `storage.ts`, `kafka.ts`, `model.ts`: OpenBao/Vault KV loader (`wps_*`, `model_api_key`), Redis locks/rate limits/cache, RustFS S3 uploads/exports, Kafka producer/admin client, and Pi OpenAI-completions model adapter.
 - API errors use `{ code, message, trace_id, details? }`; request trace IDs come from `x-request-id` or a generated `trace` ID.
 
 ### Frontend
@@ -57,34 +62,37 @@ WPS webhook (event / callback / bot)
 - `lib/api.ts` calls same-origin `/api/v1/...`; login and `/auth/me` set module-level CSRF token; non-GET requests attach `X-CSRF-Token`; errors throw `ApiClientError`.
 - `lib/auth.tsx` owns session/user/permissions and `can()`; `lib/types.ts` duplicates API response types manually (web does **not** import `packages/contracts`).
 - Pages use TanStack Query for server state and local `useState` for forms; mutations invalidate query keys; reactive lists poll every 5s; overview/runtime/run detail use `EventSource` SSE streams.
-- App/Bot save uses `If-Match`; Agent Studio saves a new immutable version, then validate/test/publish. UI primitives are in `components/ui.tsx`; styling is global `styles.css` (not Tailwind/Radix); ECharts is wrapped by `components/Chart.tsx`.
+- App CRUD uses `/api/v1/apps` with `If-Match` ETags; `AppBotPage` shows one card per WPS app with its inline implicit bot settings (default Agent, reply style, card template, welcome), secret rotation, per-app callback URLs, status toggles, and connection checks. `AgentsPage` supports creating agents (auto v1) and deleting unused agents; Agent Studio configures MCP services, tool whitelist (collapsible per business domain), Skill packages and Pi plugins, then saves a new immutable version, validates/tests and publishes to a selected App. UI primitives are in `components/ui.tsx`; styling is global `styles.css` (not Tailwind/Radix); ECharts is wrapped by `components/Chart.tsx`.
 
 ### Known demo boundaries
 
 These are intentional/local gaps; confirm before treating behavior as production-ready:
-- `modelRoute` is loaded but actual inference always uses Pi/faux demo model; tool execution is mock WPS data.
-- Skills are appended to the system prompt; Pi plugins are stored/toggled but not executed; quotas/DLP and some feature switches are not enforced.
-- `DLQ` replay currently marks messages `REPLAYED` without re-enqueueing. `steer`/`follow_up` input is drained after a run finishes; live steering is incomplete.
-- Lease fields exist, but lease expiry/fencing and crash recovery are not fully enforced. `WAITING_INPUT`/`TIMED_OUT` have no writers.
-- `beforeToolCall` ignores `approval_rules` details (all writes require approval); `decideApproval` relies on supplied `parameter_hash` when present.
-- `rollbackRelease` without an explicit target may choose the highest non-active release rather than the last active release.
+- Model inference and WPS tool calls require real `MODEL_*` gateway config and per-app Vault credentials (`secret_ref`, used to obtain app tokens) or an injected `WPS365_ACCESS_TOKEN` for tests; without them runs fail clearly (`MODEL_CONFIG_INVALID`) and WPS CLI calls retry into DLQ. Delegated-identity tools (calendar/drive/mail) still need a user OAuth/delegated token.
+- Skills are appended to the system prompt; Pi plugins are stored/toggled but not executed; quotas/DLP and some feature switches are not fully enforced (run creation enforces the Redis `runs_per_hour` quota).
+- `steer`/`follow_up` input is drained after a run finishes; live steering is incomplete.
+- Lease fields and Redis run lock exist, but lease expiry/fencing and crash recovery are not fully enforced. `WAITING_INPUT` is written by the built-in `ask_user` tool and resumed by chat replies; `TIMED_OUT` still has no writer.
+- `beforeToolCall` ignores `approval_rules` details (all writes require approval); `decideApproval` enforces requester ownership (`requested_by` / conversation user) with `platform_admin` / `app_admin` / `ops` fallback, and relies on supplied `parameter_hash` when present.
+- WPS user approval is text-command based (`批准` / `拒绝`) in chat; the `approval_card` outbound is a readable text prompt, not a native WPS interactive card.
+- Skill Runner dependencies are image-managed (`SKILL_PYTHON_IMAGE`); there is no runtime `pip install`.
+- `rollbackRelease` without an explicit target applies to the primary Bot and chooses the highest-numbered other release for that Bot; prefer passing an explicit release id.
 - Callback actor fallback and `WPS_ALLOW_UNSIGNED=true` are local conveniences; harden before real deployment.
-- `WPS_MCP_MODE=cli` validates tool discovery only; `wps_airpage_search` is not currently mapped in `CLI_TOOL_ALIASES`.
+- Local WPS file attachments download via the chat resource endpoint and text extraction supports DOCX/XLSX/PPTX/plain text; PDF/images/other binary formats are saved but not auto-extracted.
+- Console auth is still local cookie sessions; OIDC/SSO is not wired yet.
 
 ## Key Directories
 
 | Path | Purpose |
 |---|---|
-| `apps/server/src/` | Fastify API, auth, DB, runtime, outbox, release service, WPS security, mock tools, MCP CLI client |
+| `apps/server/src/` | Fastify API, auth, PostgreSQL/Redis/OpenBao/S3/Kafka clients, runtime, release service, WPS security, real CLI MCP client |
 | `apps/server/src/routes/` | Domain route modules (`auth`, `config`, `agents`, `plugins`, `runs`, `ops`, `webhooks`) |
-| `apps/server/test/` | Integration tests (Vitest), currently one platform test file |
-| `apps/server/data/` | Local SQLite/uploads runtime data (ignored); delete to reset demo |
+| `apps/server/test/` | Integration tests (Vitest), currently one platform test file requiring local Docker middleware |
+| `deploy/docker-compose.yml` | Local real middleware stack: PostgreSQL, Redpanda(Kafka), Redis, RustFS, OpenBao(Vault-compatible) |
 | `apps/web/src/pages/` | Console pages grouped by area (overview, agents, releases, plugins, runs, ops, admin) |
 | `apps/web/src/components/` | App shell, UI primitives, ECharts wrapper |
 | `apps/web/src/lib/` | API client, auth context, formatting/status labels, hand-written types |
 | `packages/contracts/src/index.ts` | Shared roles/permissions/tool/API types used by server; not consumed by web |
 | `docs/` | Product, backend, frontend design docs plus bundled CLI guide |
-| `wps365-cli` | Prebuilt macOS x86_64 CLI artifact; do not rebuild or assume source exists |
+| `wps365-cli` | Prebuilt macOS x86_64 CLI artifact; Linux hosts need a matching Linux build via `WPS365_CLI_PATH` |
 
 ## Development Commands
 
@@ -102,11 +110,12 @@ pnpm test                    # server Vitest only
 ```
 
 Important command constraints:
-- `apps/server/src/env.ts` resolves `DATA_DIR`, `webDir` (`../web/dist`), and default CLI path (`../../wps365-cli`) from **process cwd**. Run server scripts from `apps/server` (pnpm filters do this); do not run `node apps/server/dist/index.js` from repo root.
-- `.env` is **not loaded automatically**. Export variables in the shell or use `node --env-file`; `.env.example` is a template only.
-- Server defaults: `PORT=3001`, `HOST=0.0.0.0`, `DATA_DIR=./data`, `WPS_MCP_MODE=mock`. Relevant vars: `WPS_APP_ID`, `WPS_APP_SECRET`, `WPS_ENCRYPT_KEY`, `WPS_APP_KEY`, `WPS_ALLOW_UNSIGNED`, `WPS365_CLI_PATH`, `DEMO_PASSWORD`, `WPS365_ACCESS_TOKEN`.
-- Reset local demo data by stopping the server and removing `apps/server/data/platform.sqlite*` and `apps/server/data/uploads/`; restart reseeds.
-- `pnpm build` then `pnpm start` is the production-style static-serving path. Build artifacts (`dist/`) and data are ignored; `apps/web/tsconfig.tsbuildinfo` is generated and currently not ignored.
+- Docker middleware: `docker compose -f deploy/docker-compose.yml up -d` (images use `REGISTRY`, default `docker.1ms.run`).
+- `apps/server/src/env.ts` resolves `webDir` (`../web/dist`) and default CLI path (`../../wps365-cli`) from **process cwd**. Run server scripts from `apps/server` (pnpm filters do this); do not run `node apps/server/dist/index.js` from repo root.
+- `.env` is **not loaded automatically**. Use `set -a; source .env; set +a` (or `node --env-file`); `.env.example` is a template only.
+- Server defaults: `PORT=3001`, `HOST=0.0.0.0`, `DATABASE_URL` / `KAFKA_BROKERS` / `REDIS_URL` / `S3_*` / `VAULT_*` pointing at local compose, `WPS_MCP_MODE=cli`, `SEED_DEMO_DATA=false`. See `.env.example`.
+- Reset local data with `DB_RESET_ON_START=true` or by dropping the database/Redis/RustFS bucket/OpenBao path; restart reseeds. Tests use `wps_agent_test` DB/schema reset.
+- `pnpm build` then `pnpm start` is the production-style static-serving path. Build artifacts (`dist/`) and `.env` are ignored.
 
 Safe bundled CLI checks (isolated config; never touch user config/keychain or real WPS data):
 
@@ -152,13 +161,15 @@ CLI conventions: use `-o json`; `json/yaml` preserve the `{code,msg,data}` envel
 | `apps/server/src/index.ts` | Server bootstrap, middleware, route registration, static SPA fallback |
 | `apps/server/src/agent-runtime.ts` | Pi Agent loop, tool policy/approval pause/resume, outbox handlers, SSE run events |
 | `apps/server/src/release-service.ts` | Agent version validation, config snapshots, releases, canary/activate/rollback |
-| `apps/server/src/events.ts` | SQLite outbox relay, retry/DLQ, processed-event dedupe, SSE hub |
-| `apps/server/src/db.ts` | SQLite schema/access helpers and transaction wrapper |
-| `apps/server/src/seed.ts` | Demo users, agent/release, runs, approval, metrics, DLQ, audits |
+| `apps/server/src/events.ts` | PostgreSQL outbox relay -> Kafka, consumer retry/DLQ, processed-event dedupe, SSE hub |
+| `apps/server/src/db.ts` | PostgreSQL schema/access helpers and AsyncLocalStorage transaction wrapper |
+| `apps/server/src/seed.ts` | Base users/agent/release/secrets/quotas; optional demo scenarios when `SEED_DEMO_DATA=true` |
 | `apps/server/src/auth.ts` | Session cookie, CSRF, RBAC, error handler, auth hooks |
 | `apps/server/src/security.ts` | Password hashing, WPS HMAC/KSO-1 signing, AES event encryption/decryption |
-| `apps/server/src/catalog.ts` | Local curated tool catalog, mock execution, canonical JSON/parameter hash |
-| `apps/server/src/mcp-cli.ts` | Isolated `wps365-cli mcp serve` tool-list validation client |
+| `apps/server/src/catalog.ts` | Curated tool catalog, real CLI tool mapping/execution, canonical JSON/parameter hash |
+| `apps/server/src/mcp-cli.ts` | Persistent `wps365-cli mcp serve` stdio JSON-RPC client (`tools/list`, `tools/call`) |
+| `apps/server/src/vault.ts`, `redis.ts`, `storage.ts`, `kafka.ts`, `model.ts` | OpenBao/Vault KV, Redis helpers, RustFS S3, Kafka client, OpenAI-compatible model adapter |
+| `deploy/docker-compose.yml`, `.env.real.example` | Local real middleware stack and environment template |
 | `apps/server/src/routes/*.ts` | API/webhook route modules; register new domain here |
 | `apps/server/test/platform.test.ts` | End-to-end API/integration coverage |
 | `apps/web/src/App.tsx` | Route table, permission guards, query client |
@@ -177,23 +188,24 @@ CLI conventions: use `-o json`; `json/yaml` preserve the `{code,msg,data}` envel
 ## Runtime/Tooling Preferences
 
 - Use Node.js 22+; Node 24 is the verified local runtime. Use pnpm 11 (`pnpm@11.7.0`), not npm/yarn. `pnpm-workspace.yaml` allows builds for `esbuild` and `protobufjs`.
-- No external services are required for local development: SQLite lives under `apps/server/data/`, uploads under `apps/server/data/uploads/`, and `fauxProvider`/mock tools keep the demo deterministic. Do not assume PostgreSQL/Kafka/Redis/S3/KMS/OIDC are present.
+- Real local development requires the Docker middleware stack (`deploy/docker-compose.yml`): PostgreSQL 16, Redpanda(Kafka), Redis 7, RustFS(S3), OpenBao(Vault-compatible). Model calls need an OpenAI-compatible gateway; WPS calls need real CLI credentials. No Ollama/mock provider is used.
 - Vite dev server runs on `5173` and proxies `/api` and `/webhooks` to `127.0.0.1:3001`; the backend static server uses `apps/web/dist` and SPA fallback for non-API/non-webhook GETs.
 - The server is cwd-sensitive and does not load `.env`; prefer `pnpm --filter @wps-agent/server ...` scripts or `cd apps/server`.
-- `node:sqlite` is synchronous and experimental in the Node version; keep transactions short and never nest `transaction`.
-- Optional real MCP discovery: set `WPS_MCP_MODE=cli` and ensure `WPS365_CLI_PATH` points at the bundled binary. The CLI client spawns a temporary config dir and sends `initialize`/`tools/list`; it does not execute business tools.
-- Bundled CLI is macOS x86_64; if running on another architecture, use an official matching build. Treat CLI/spec upgrades as controlled changes and regression-test afterward.
-- Before changing generated/runtime data, remember `apps/server/data/`, `dist/`, logs, and secrets are not source. Do not commit credentials or runtime artifacts.
+- PostgreSQL helpers are async; `transaction` uses AsyncLocalStorage and nested calls join the outer transaction. Keep transactions short; avoid network calls inside transactions except the outbox/seed paths already doing so.
+- `wps365-cli mcp serve` is spawned per domain set with an isolated temp config dir unless `WPS365_CONFIG_DIR` is set; tokens come from `WPS365_ACCESS_TOKEN` or OpenBao (`wps_access_token`). Business `code != 0` is treated as tool failure.
+- Bundled CLI is macOS x86_64; Linux hosts must set `WPS365_CLI_PATH` to a Linux build (e.g. `/opt/wps365-cli`). Treat CLI/spec upgrades as controlled changes and regression-test afterward.
+- Before changing generated/runtime data, remember `dist/`, logs, `.env`, Postgres/Redis/RustFS/OpenBao volumes, and secrets are not source. Do not commit credentials or runtime artifacts.
 
 ## Testing & QA
 
 - Framework: Vitest 3.2.4; `pnpm test` runs `pnpm --filter @wps-agent/server test` (`vitest run`). There is no Vitest config, coverage threshold, web test script, or CI workflow.
-- Existing suite `apps/server/test/platform.test.ts` spawns the real server via `tsx src/index.ts` on **hardcoded port 3107** with a temp `DATA_DIR`, `NODE_ENV=test`, and `WPS_ALLOW_UNSIGNED=true`; it polls `/healthz`, logs in as `admin@wps.local / Admin@123`, and uses `request`/`api`/`waitFor`/`waitRun` helpers with cookie + CSRF.
-- Current coverage: auth/CSRF, read-only Pi run, write approval pause/resume, release create/validate/test/canary/activate/rollback, signed/encrypted WPS event + challenge, RBAC, and canonical JSON/parameter hash. `afterAll` sends `SIGTERM` and removes temp data (not a full graceful-shutdown assertion).
+- `pnpm test` requires the Docker middleware stack running. `apps/server/test/platform.test.ts` creates/uses database `wps_agent_test` (schema reset via `DB_RESET_ON_START=true`), starts local HTTP stubs for the OpenAI-compatible model and WPS API (`WPS365_API_BASE`) in the test process, and spawns the real server via `tsx src/index.ts` on **hardcoded port 3107** with `NODE_ENV=test` and isolated per-run Kafka group `wps-agent-platform-test-<pid>`/OpenBao path/S3 bucket `*-test`.
+- It polls `/healthz`, logs in as `admin@wps.local / Admin@123`, and uses `request`/`api`/`waitFor`/`waitRun` helpers with cookie + CSRF. Real `wps365-cli mcp serve` is exercised through the WPS HTTP stub; the Pi openai-completions adapter is exercised through the model stub.
+- Current coverage: auth/CSRF, read-only Pi run + real CLI tool, write approval pause/resume, release create/validate/test/canary/activate/rollback, signed/encrypted WPS event + challenge, RBAC, and canonical JSON/parameter hash. `afterAll` sends `SIGTERM` (graceful shutdown closes Kafka/Redis/DB/CLI sessions) and closes stubs.
 - Known gaps to account for when extending:
   - `apps/server/tsconfig.json` includes only `src/**/*.ts`, so tests are **not typechecked** by `pnpm typecheck`; run `pnpm test` and, if needed, a direct test typecheck.
   - No negative security tests yet (bad signature, stale timestamp/replay, KSO-1/callback/bot paths, decrypt failure) and no approval tamper/reject/expire cases.
   - No coverage for cancellation, leases/fencing, retries, DLQ replay, SSE, skills/MCP/plugins, secrets rotation, app/bot config conflicts, quotas/model routes, audit export, or static SPA fallback.
-  - Fixed port 3107 means parallel/repeated test runs can collide; `DEMO_PASSWORD` override breaks the test login; fixed nonce/time are used in signed-event tests.
+  - Fixed port 3107 means parallel/repeated test runs can collide; tests require local middleware and a Linux `wps365-cli` (or `WPS365_CLI_PATH`); `DEMO_PASSWORD` override breaks the test login; fixed nonce/time are used in signed-event tests.
 - For UI changes, run the actual console and verify the surface; there is currently no automated frontend test stack. `pnpm dev` (or `pnpm build && pnpm start`) plus browser login is the manual check; confirm no console errors and exercise permissions/empty states/error states.
-- Standard verification after code changes: `pnpm typecheck`, relevant `pnpm test`, and `pnpm build` (then smoke `pnpm start` when static serving/runtime wiring changed). Do not run the bundled CLI against real WPS credentials or live data; use isolated `WPS365_CONFIG_DIR`/`WPS365_KEYRING_BACKEND=file`/`WPS365_ACCESS_TOKEN=dummy` for probes.
+- Standard verification after code changes: `pnpm typecheck`, relevant `pnpm test` (with middleware up), and `pnpm build` (then smoke `pnpm start` when static serving/runtime wiring changed). Do not run the CLI against real WPS credentials or live data during routine checks; use isolated `WPS365_CONFIG_DIR`/`WPS365_KEYRING_BACKEND=file`/`WPS365_ACCESS_TOKEN=dummy` or the test WPS stub.
