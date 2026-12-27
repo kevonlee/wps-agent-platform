@@ -27,7 +27,7 @@
 4. Outbox relay publishes to Kafka; consumer calls `handleNormalizedEvent()` / `handleMessageEvent()` in `agent-runtime.ts`.
 5. Resolve sender display name and attachments, upsert conversation keyed by `conversation_key`, store inbound message, and decide:
    - attachment-only message -> save pending input and reply with intent prompt;
-   - active `WAITING_INPUT` run -> enqueue `agent.run.control` `input_resume`;
+   - active `WAITING_INPUT` run -> enqueue `agent.run.control` `input_resume` (after lazy stale check);
    - active `WAITING_APPROVAL` run + text command (`批准`/`拒绝`, etc.) -> enqueue approval decision;
    - active run + normal message -> queue `run_inputs` (`steer`/`follow_up`; currently drained after run completion);
    - otherwise -> `createRun()`.
@@ -47,6 +47,7 @@
 - Approval decisions verify `parameter_hash`, expiry, and requester ownership (`requested_by` or conversation user ID). The requester can approve from WPS chat (`批准`/`拒绝`) or console; `platform_admin`/`app_admin`/`ops` retain fallback approval permissions. Resuming rechecks policy before executing the pending tool.
 - `ask_user` replies are handled as `input_resume`, not new runs. `WAITING_APPROVAL`/`WAITING_INPUT` resumes reuse the stored Pi message state.
 - `loadConversationHistory()` loads prior messages for new runs, filters transient assistant notices, merges same-role messages, and caps history (last 24 messages, 12k chars total, 3k per message).
+- `reapStaleRuns()` runs at startup and on `RUN_REAPER_INTERVAL_MS` (default 30s), terminalizing `WAITING_INPUT`, `WAITING_APPROVAL`, `QUEUED`, and lease-expired `RUNNING` runs as `TIMED_OUT`; it expires pending approvals/inputs and clears stale attachment context. `handleMessageEvent()` lazily expires a stale active run before routing a new message.
 
 ### Eventing, middleware, and SSE
 
@@ -224,7 +225,7 @@ rm -rf "$TMP"
 
 ## Testing & QA
 
-- Framework: Vitest 3 (`vitest run`) with no Vitest config, setup file, coverage config, or web test script. The only suite is `apps/server/test/platform.test.ts` (currently 17 tests; 16 end-to-end + helper test). No CI workflow, lint, or format checks.
+- Framework: Vitest 3 (`vitest run`) with no Vitest config, setup file, coverage config, or web test script. The only suite is `apps/server/test/platform.test.ts` (currently 18 tests; 17 end-to-end + helper test). No CI workflow, lint, or format checks.
 - Run from repo root with middleware up: `pnpm test`. Direct/filtered:
   ```bash
   pnpm --filter @wps-agent/server exec vitest run test/platform.test.ts
@@ -239,7 +240,7 @@ rm -rf "$TMP"
 ### Known Boundaries
 
 - Console auth is local cookie sessions; OIDC/SSO/KMS are not wired, OpenBao is dev-mode in Compose, and `WPS_ALLOW_UNSIGNED`/demo credentials are local-only.
-- All write/high-risk tools currently require approval; `approval_rules` details and risk overrides are ignored. Runtime Agent/tool-version limits beyond route limits, DLP/fallbacks, live steering, lease fencing/crash recovery, and `TIMED_OUT` writes are incomplete.
+- All write/high-risk tools currently require approval; `approval_rules` details and risk overrides are ignored. Runtime Agent/tool-version limits beyond route limits, DLP/fallbacks, and live steering are incomplete. Stale lease-expired runs are terminalized by the reaper, but automatic crash recovery/fencing of in-flight work is not implemented.
 - Pi plugins are stored/toggled but not executed; only `write_tools_enabled` is checked among feature switches.
 - Skill dependencies are image-managed (no runtime `pip install`); per-skill `manifest.network` is not enforced. Runner exposes network by default unless container/network policy restricts it.
 - Images/audio/video and binary attachment formats without a text extractor are stored but not parsed; cloud attachment resolution depends on WPS enterprise entitlements and scopes.

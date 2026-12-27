@@ -435,6 +435,8 @@ const SCHEMA_SQL = `
     WHERE status IN ('QUEUED', 'RUNNING', 'WAITING_APPROVAL', 'WAITING_INPUT');
   CREATE INDEX IF NOT EXISTS idx_runs_created ON runs (created_at DESC);
   CREATE INDEX IF NOT EXISTS idx_runs_status ON runs (status, created_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_runs_status_lease ON runs (status, lease_expires_at);
+  CREATE INDEX IF NOT EXISTS idx_runs_status_updated ON runs (status, updated_at);
 
   CREATE TABLE IF NOT EXISTS run_steps (
     id TEXT PRIMARY KEY,

@@ -15,6 +15,15 @@ let consumer: Consumer | null = null;
 const relayLockKey = "wps-agent:outbox:relay";
 const relayOwner = randomUUID();
 
+function physicalTopic(topic: string): string {
+  return `${env.kafkaTopicPrefix}${topic}`;
+}
+
+function logicalTopic(topic: string): string {
+  const prefix = env.kafkaTopicPrefix;
+  return prefix && topic.startsWith(prefix) ? topic.slice(prefix.length) : topic;
+}
+
 export const OUTBOX_TOPICS = [
   "wps.inbound.normalized",
   "agent.run.requested",
@@ -92,7 +101,7 @@ async function processOutboxOnce(): Promise<number> {
         if (env.kafkaDisabled) {
           await dispatchToHandlers(row, payload);
         } else {
-          await publishKafka(row.topic, row.key, envelopeOf(row, payload));
+          await publishKafka(physicalTopic(row.topic), row.key, envelopeOf(row, payload));
         }
         await run("UPDATE outbox_events SET status = 'SENT', sent_at = ?, last_error = NULL WHERE id = ?", now(), row.id);
       } catch (error) {
@@ -193,11 +202,11 @@ export async function startKafkaConsumer(): Promise<void> {
   });
   await consumer.connect();
   for (const topic of topics) {
-    await consumer.subscribe({ topic, fromBeginning: false });
+    await consumer.subscribe({ topic: physicalTopic(topic), fromBeginning: false });
   }
   await consumer.run({
     eachMessage: async ({ topic, message }) => {
-      await handleKafkaEnvelope(topic, message.value);
+      await handleKafkaEnvelope(logicalTopic(topic), message.value);
     },
   });
 }

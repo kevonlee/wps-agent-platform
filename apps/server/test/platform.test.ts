@@ -333,6 +333,7 @@ beforeAll(async () => {
       KAFKA_BROKERS: process.env.KAFKA_BROKERS ?? "127.0.0.1:9092",
       KAFKA_CLIENT_ID: `wps-agent-platform-test-${process.pid}`,
       KAFKA_CONSUMER_GROUP: `wps-agent-platform-test-${process.pid}`,
+      KAFKA_TOPIC_PREFIX: `wps-agent-test-${process.pid}-`,
       S3_ENDPOINT: process.env.S3_ENDPOINT ?? "http://127.0.0.1:9000",
       S3_REGION: process.env.S3_REGION ?? "us-east-1",
       S3_ACCESS_KEY: process.env.S3_ACCESS_KEY ?? "minioadmin",
@@ -362,6 +363,7 @@ beforeAll(async () => {
       WPS365_AUTH: "",
       WPS365_CONFIG_DIR: "",
       SEED_DEMO_DATA: "false",
+      RUN_REAPER_INTERVAL_MS: "5000",
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -501,6 +503,7 @@ describe("platform API", () => {
     expect(rows.some((message) => String(message.content).includes("历史记录包含第一轮测试消息"))).toBe(true);
   }, 30000);
 
+
   it("pauses write tool for approval and resumes after approval", async () => {
     const sim = await api("/api/v1/dev/simulate-message", { method: "POST", body: { text: "帮我新建一个明天上午10点的产品评审会议日程", user_id: "u_demo", chat_id: "chat_test_write" } });
     expect(sim.status).toBe(200);
@@ -605,6 +608,77 @@ describe("platform API", () => {
     expect(callbackResponse.status).toBe(200);
     const cardDone = await waitRun(cardRunId, ["SUCCEEDED", "FAILED"]);
     expect((cardDone.run as Record<string, unknown>).status).toBe("SUCCEEDED");
+  }, 30000);
+
+  it("times out stale waiting, running, and approval runs", async () => {
+    const staleAt = "2020-01-01T00:00:00.000Z";
+    const db = new Pool({ connectionString: testDatabaseUrl });
+    try {
+      const inputSim = await api("/api/v1/dev/simulate-message", {
+        method: "POST",
+        body: { text: "请先询问我喜欢的颜色", user_id: "u_reap_input", chat_id: "chat_reap_input" },
+      });
+      const inputRunId = String(inputSim.json.run_id);
+      const inputWaiting = await waitRun(inputRunId, ["WAITING_INPUT", "FAILED"]);
+      expect((inputWaiting.run as Record<string, unknown>).status).toBe("WAITING_INPUT");
+      await db.query("UPDATE runs SET updated_at = $1 WHERE id = $2", [staleAt, inputRunId]);
+
+      const approvalSim = await api("/api/v1/dev/simulate-message", {
+        method: "POST",
+        body: { text: "帮我新建一个明天上午10点的产品评审会议日程", user_id: "u_reap_approval", chat_id: "chat_reap_approval" },
+      });
+      const approvalRunId = String(approvalSim.json.run_id);
+      const approvalWaiting = await waitRun(approvalRunId, ["WAITING_APPROVAL", "FAILED"]);
+      expect((approvalWaiting.run as Record<string, unknown>).status).toBe("WAITING_APPROVAL");
+      const pendingApprovals = await api("/api/v1/approvals?status=PENDING");
+      const pendingApproval = (pendingApprovals.json.items as Array<Record<string, unknown>>).find((item) => item.run_id === approvalRunId);
+      expect(pendingApproval).toBeTruthy();
+      await db.query("UPDATE approvals SET expires_at = $1 WHERE id = $2", [staleAt, String(pendingApproval?.id)]);
+      await db.query("UPDATE runs SET updated_at = $1 WHERE id = $2", [staleAt, approvalRunId]);
+
+      const runningSim = await api("/api/v1/dev/simulate-message", {
+        method: "POST",
+        body: { text: "请先询问我喜欢的颜色", user_id: "u_reap_running", chat_id: "chat_reap_running" },
+      });
+      const runningRunId = String(runningSim.json.run_id);
+      const runningWaiting = await waitRun(runningRunId, ["WAITING_INPUT", "FAILED"]);
+      expect((runningWaiting.run as Record<string, unknown>).status).toBe("WAITING_INPUT");
+      await db.query(
+        "UPDATE runs SET status = 'RUNNING', lease_owner = 'stale-worker', lease_expires_at = $1, updated_at = $1 WHERE id = $2",
+        [staleAt, runningRunId],
+      );
+
+      const reaped = await waitFor(async () => {
+        const [inputDetail, approvalDetail, runningDetail] = await Promise.all([
+          api(`/api/v1/runs/${inputRunId}`),
+          api(`/api/v1/runs/${approvalRunId}`),
+          api(`/api/v1/runs/${runningRunId}`),
+        ]);
+        const inputRun = inputDetail.json.run as Record<string, unknown>;
+        const approvalRun = approvalDetail.json.run as Record<string, unknown>;
+        const runningRun = runningDetail.json.run as Record<string, unknown>;
+        if ([inputRun, approvalRun, runningRun].every((run) => run?.status === "TIMED_OUT")) {
+          return { inputRun, approvalRun, runningRun };
+        }
+        return false;
+      }, 15000);
+      expect(reaped.inputRun.error_code).toBe("INPUT_TIMEOUT");
+      expect(reaped.approvalRun.error_code).toBe("APPROVAL_EXPIRED");
+      expect(reaped.runningRun.error_code).toBe("RUN_LEASE_EXPIRED");
+
+      const expiredApproval = await api(`/api/v1/approvals/${String(pendingApproval?.id)}`);
+      expect((expiredApproval.json.approval as Record<string, unknown> | undefined)?.status ?? expiredApproval.json.status).toBe("EXPIRED");
+
+      const nextSim = await api("/api/v1/dev/simulate-message", {
+        method: "POST",
+        body: { text: "帮我查一下今天的日程", user_id: "u_reap_input", chat_id: "chat_reap_input" },
+      });
+      expect(String(nextSim.json.run_id)).not.toBe(inputRunId);
+      const nextDone = await waitRun(String(nextSim.json.run_id), ["SUCCEEDED", "FAILED"], 20000);
+      expect((nextDone.run as Record<string, unknown>).status).toBe("SUCCEEDED");
+    } finally {
+      await db.end();
+    }
   }, 30000);
 
   it("persists MCP, skill and Pi plugin bindings on agent versions", async () => {

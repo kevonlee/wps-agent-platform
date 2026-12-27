@@ -47,6 +47,7 @@ export const env = {
     .filter(Boolean),
   kafkaClientId: process.env.KAFKA_CLIENT_ID ?? "wps-agent-platform",
   kafkaConsumerGroup: process.env.KAFKA_CONSUMER_GROUP ?? "wps-agent-platform",
+  kafkaTopicPrefix: process.env.KAFKA_TOPIC_PREFIX ?? "",
   kafkaDisabled: bool(process.env.KAFKA_DISABLED, false),
 
   redisUrl: process.env.REDIS_URL ?? "redis://127.0.0.1:6379",
@@ -99,6 +100,14 @@ export const env = {
     runnerNetwork: process.env.SKILL_RUNNER_NETWORK ?? "bridge",
     runnerMaxConcurrency: Math.max(1, int(process.env.SKILL_RUNNER_MAX_CONCURRENCY, 32)),
     cacheDir: process.env.SKILL_CACHE_DIR ?? path.resolve(rootDir, "data/skill-cache"),
+  },
+
+  run: {
+    leaseMs: Math.max(15_000, int(process.env.RUN_LEASE_MS, 45_000)),
+    waitingInputTtlMs: Math.max(10_000, int(process.env.RUN_WAITING_INPUT_TTL_MS, 10 * 60 * 1000)),
+    approvalTtlMs: Math.max(10_000, int(process.env.RUN_APPROVAL_TTL_MS, 30 * 60 * 1000)),
+    queueTimeoutMs: Math.max(10_000, int(process.env.RUN_QUEUE_TIMEOUT_MS, 2 * 60 * 1000)),
+    reaperIntervalMs: Math.max(5_000, int(process.env.RUN_REAPER_INTERVAL_MS, 30_000)),
   },
 
   sessionTtlMs: 8 * 60 * 60 * 1000,

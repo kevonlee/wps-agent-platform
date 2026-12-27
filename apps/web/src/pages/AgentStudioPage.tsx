@@ -126,12 +126,13 @@ export function AgentStudioPage() {
     const limits = version.limits ?? {};
     const selectedSkills = version.skill_ids ?? [];
     const hasPythonSkill = agentQuery.data.catalog.skills.some((skill) => selectedSkills.includes(skill.id) && skill.runtime === "python" && (skill.scripts_count ?? 0) > 0);
+    const loadedTools = allowlist.length
+      ? allowlist.filter((name) => allTools.includes(name))
+      : agentQuery.data.catalog.tools.filter((tool) => tool.risk === "read").map((tool) => tool.name);
     setForm({
       system_prompt: version.system_prompt,
       model_route_id: version.model_route_id,
-      selectedTools: allowlist.length ? allowlist.filter((name) => allTools.includes(name)) : agentQuery.data.catalog.tools
-        .filter((tool) => tool.risk === "read" && (tool.name !== "skill_run" || hasPythonSkill))
-        .map((tool) => tool.name),
+      selectedTools: loadedTools.filter((name) => name !== "skill_run" || hasPythonSkill),
       selectedMcpServers: version.mcp_server_ids ?? [],
       selectedSkills,
       selectedPlugins: version.plugin_ids ?? [],
@@ -251,6 +252,7 @@ export function AgentStudioPage() {
   const canPublish = auth.can("release:publish");
   const selectedVersion = data.versions.find((version) => version.id === selectedVersionId);
   const selectedModelRoute = data.catalog.model_routes.find((route) => String(route.id) === form.model_route_id);
+  const hasPythonSkillSelected = data.catalog.skills.some((skill) => form.selectedSkills.includes(skill.id) && skill.runtime === "python" && (skill.scripts_count ?? 0) > 0);
 
   const toggleTool = (name: string) => {
     if (!canEdit) return;
@@ -491,7 +493,7 @@ export function AgentStudioPage() {
               subtitle={`已选 ${form.selectedTools.length} / ${availableTools.length}；按业务域折叠展示，写工具在运行时强制进入审批流程。`}
               actions={canEdit ? (
                 <>
-                  <Button size="sm" onClick={() => updateForm({ selectedTools: availableTools.filter((tool) => tool.risk === "read").map((tool) => tool.name) })}>全选只读</Button>
+                  <Button size="sm" onClick={() => updateForm({ selectedTools: availableTools.filter((tool) => tool.risk === "read" && (tool.name !== "skill_run" || hasPythonSkillSelected)).map((tool) => tool.name) })}>全选只读</Button>
                   <Button size="sm" onClick={() => updateForm({ selectedTools: [] })}>清空</Button>
                 </>
               ) : undefined}
@@ -516,11 +518,12 @@ export function AgentStudioPage() {
                         <div className="tool-grid">
                           {tools.map((tool) => {
                             const checked = form.selectedTools.includes(tool.name);
+                            const requiresPythonSkill = tool.name === "skill_run" && !hasPythonSkillSelected;
                             return (
                               <label key={tool.name} className={`tool-option ${checked ? "checked" : ""}`}>
-                                <input type="checkbox" checked={checked} onChange={() => toggleTool(tool.name)} disabled={!canEdit} />
+                                <input type="checkbox" checked={checked} onChange={() => toggleTool(tool.name)} disabled={!canEdit || requiresPythonSkill} />
                                 <div style={{ minWidth: 0 }}>
-                                  <div className="tool-option-title">{tool.label} <RiskBadge risk={tool.risk} /><Badge tone={tool.auth_modes?.length === 2 ? "info" : tool.identity === "delegated" ? "warning" : "muted"}>{tool.auth_modes?.length === 2 ? "app / delegated" : tool.identity === "delegated" ? "用户身份" : "应用身份"}</Badge></div>
+                                  <div className="tool-option-title">{tool.label} <RiskBadge risk={tool.risk} /><Badge tone={tool.auth_modes?.length === 2 ? "info" : tool.identity === "delegated" ? "warning" : "muted"}>{tool.auth_modes?.length === 2 ? "app / delegated" : tool.identity === "delegated" ? "用户身份" : "应用身份"}</Badge>{requiresPythonSkill ? <Badge tone="muted">需先绑定 Python Skill</Badge> : null}</div>
                                   <div className="tool-option-desc">{tool.description}</div>
                                   <div className="tool-option-name">{tool.name}</div>
                                 </div>
@@ -550,7 +553,7 @@ export function AgentStudioPage() {
           <Card className="card-pad">
             <SectionTitle
               title="Skill 配置"
-              subtitle={`已选 ${form.selectedSkills.length} / ${data.catalog.skills.length}；仅已审核、启用且被版本引用的 Skill 会被加载。SKILL.md 注入系统提示词，Python 脚本通过 skill_run 在无网络沙箱中执行。`}
+              subtitle={`已选 ${form.selectedSkills.length} / ${data.catalog.skills.length}；仅已审核、启用且被版本引用的 Skill 会被加载。SKILL.md 注入系统提示词，Python 脚本通过 skill_run 在隔离沙箱中执行。`}
               actions={canEdit && data.catalog.skills.length ? (
                 <>
                   <Button size="sm" onClick={() => updateForm({ selectedSkills: data.catalog.skills.map((skill) => skill.id) })}>全选</Button>

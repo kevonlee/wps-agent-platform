@@ -171,7 +171,7 @@ function formatApprovalPrompt(input: {
     argLines.length ? argLines.join("\n") : "- 无",
     `审批编号：${input.approvalId}`,
     "回复「批准」继续，或回复「拒绝」取消（可附原因，例如：拒绝 参数不对）。",
-    "审批 30 分钟内有效。",
+    `审批 ${Math.max(1, Math.round(env.run.approvalTtlMs / 60_000))} 分钟内有效。`,
   ].join("\n");
 }
 
@@ -688,8 +688,8 @@ function createAgent(input: {
             (id, run_id, step_id, tool_execution_id, status, risk_level, tool_name, parameter_summary, parameter_hash, requested_by, expires_at, created_at, pending_state)
            VALUES (?, ?, ?, ?, 'PENDING', ?, ?, ?, ?, ?, ?, ?, ?)`,
           approvalId, input.runId, record.stepId, record.toolExecutionId, def.risk, def.name,
-          parameterSummary, record.hash, input.userId ?? "u_unknown",
-          new Date(Date.now() + 30 * 60 * 1000).toISOString(), now(), json(pending),
+         parameterSummary, record.hash, input.userId ?? "u_unknown",
+         new Date(Date.now() + env.run.approvalTtlMs).toISOString(), now(), json(pending),
         );
         await updateRunFields(input.runId, { status: "WAITING_APPROVAL", pending_state: json(pending), lease_owner: null, lease_expires_at: null });
         flag.paused = true;
@@ -952,12 +952,178 @@ function isFinalStatus(status: string): boolean {
   return ["SUCCEEDED", "FAILED", "CANCELLED", "TIMED_OUT"].includes(status);
 }
 
+function startRunLeaseHeartbeat(runId: string, lockKey: string): NodeJS.Timeout {
+  const leaseMs = env.run.leaseMs;
+  const timer = setInterval(() => {
+    void redis.expire(lockKey, Math.max(1, Math.ceil(leaseMs / 1000))).catch(() => undefined);
+    void updateRunFields(runId, { lease_expires_at: new Date(Date.now() + leaseMs).toISOString() }).catch(() => undefined);
+  }, Math.max(1_000, Math.floor(leaseMs / 3)));
+  timer.unref?.();
+  return timer;
+}
+
+interface StaleRunReason {
+  code: string;
+  message: string;
+}
+
+function staleRunReason(runRow: Row | RunRow, nowMs = Date.now()): StaleRunReason | null {
+  const status = asString(runRow.status);
+  if (isFinalStatus(status)) return null;
+  const updatedAt = Date.parse(asString(runRow.updated_at));
+  if (status === "WAITING_INPUT") {
+    if (Number.isFinite(updatedAt) && nowMs - updatedAt >= env.run.waitingInputTtlMs) {
+      return { code: "INPUT_TIMEOUT", message: "等待用户回复超时，任务已结束" };
+    }
+    return null;
+  }
+  if (status === "QUEUED") {
+    if (Number.isFinite(updatedAt) && nowMs - updatedAt >= env.run.queueTimeoutMs) {
+      return { code: "QUEUE_TIMEOUT", message: "排队超时，任务已结束" };
+    }
+    return null;
+  }
+  if (status === "RUNNING") {
+    const runId = asString(runRow.id);
+    if (activeRuns.has(runId)) return null;
+    const leaseExpiresAt = Date.parse(asString(runRow.lease_expires_at));
+    if (Number.isFinite(leaseExpiresAt)) {
+      if (leaseExpiresAt <= nowMs) {
+        return { code: "RUN_LEASE_EXPIRED", message: "运行超时或服务中断，任务已结束" };
+      }
+      return null;
+    }
+    if (Number.isFinite(updatedAt) && nowMs - updatedAt >= Math.max(env.run.leaseMs * 2, 60_000)) {
+      return { code: "RUN_TIMEOUT", message: "运行超时或服务中断，任务已结束" };
+    }
+  }
+  return null;
+}
+
+async function finalizeTimedOutRun(runRow: Row | RunRow, code: string, message: string): Promise<boolean> {
+  const runId = asString(runRow.id);
+  const previousStatus = asString(runRow.status);
+  const finishedAt = now();
+  const result = await run(
+    `UPDATE runs
+     SET status = 'TIMED_OUT', finished_at = ?, lease_owner = NULL, lease_expires_at = NULL,
+         error_code = ?, error_message = ?, pending_state = NULL, updated_at = ?
+     WHERE id = ? AND status = ?`,
+    finishedAt, code, message, finishedAt, runId, previousStatus,
+  );
+  if (Number(result.changes) === 0) return false;
+  const pending = parsePendingState(runRow.pending_state);
+  if (pending) {
+    await updateToolExecution(pending.toolExecutionId, "FAILED");
+    await finishStep(pending.stepId, "CANCELLED", { error: code }, code);
+  }
+  await run(
+    "UPDATE approvals SET status = 'EXPIRED', decided_at = ?, reason = ? WHERE run_id = ? AND status = 'PENDING'",
+    finishedAt, message, runId,
+  );
+  await run("UPDATE run_inputs SET status = 'CANCELLED', consumed_at = ? WHERE run_id = ? AND status = 'PENDING'", finishedAt, runId);
+  await run(
+    "UPDATE tool_executions SET status = 'FAILED', finished_at = ? WHERE run_id = ? AND status IN ('PENDING','WAITING_APPROVAL','WAITING_INPUT','EXECUTING','RUNNING')",
+    finishedAt, runId,
+  );
+  await run(
+    "UPDATE run_steps SET status = 'CANCELLED', error_code = ?, finished_at = ? WHERE run_id = ? AND status IN ('RUNNING','WAITING_APPROVAL','WAITING_INPUT','PENDING')",
+    code, finishedAt, runId,
+  );
+  await addRunEvent(runId, "state", { status: "TIMED_OUT", message });
+  await audit({
+    actorType: "system",
+    actorId: "agent-worker",
+    action: "run.timeout",
+    resourceType: "run",
+    resourceId: runId,
+    traceId: asString(runRow.trace_id),
+    detail: { previous_status: previousStatus, error_code: code },
+  });
+  activeRuns.delete(runId);
+  emitRuntimeChanged();
+  return true;
+}
+
+async function expireStaleActiveRun(runRow: Row | RunRow): Promise<boolean> {
+  const runId = asString(runRow.id);
+  if (asString(runRow.status) === "WAITING_APPROVAL") {
+    const pendingApproval = await get<Row>(
+      "SELECT * FROM approvals WHERE run_id = ? AND status = 'PENDING' ORDER BY created_at DESC LIMIT 1",
+      runId,
+    );
+    if (pendingApproval) {
+      if (asString(pendingApproval.expires_at) > now()) return false;
+      const expired = await run(
+        "UPDATE approvals SET status = 'EXPIRED', decided_at = ?, reason = ? WHERE id = ? AND status = 'PENDING'",
+        now(), "审批超时", asString(pendingApproval.id),
+      );
+      if (Number(expired.changes) === 0) return false;
+      await finalizeTimedOutRun(runRow, "APPROVAL_EXPIRED", "审批超时");
+      return true;
+    }
+    const updatedAt = Date.parse(asString(runRow.updated_at));
+    if (Number.isFinite(updatedAt) && Date.now() - updatedAt >= env.run.approvalTtlMs) {
+      return finalizeTimedOutRun(runRow, "APPROVAL_MISSING", "审批状态缺失，任务已结束");
+    }
+    return false;
+  }
+  const reason = staleRunReason(runRow);
+  if (!reason) return false;
+  return finalizeTimedOutRun(runRow, reason.code, reason.message);
+}
+
+export async function reapStaleRuns(): Promise<{ expired: number }> {
+  await expireApprovals();
+  let expired = 0;
+  const nowMs = Date.now();
+  const waitingCutoff = new Date(nowMs - env.run.waitingInputTtlMs).toISOString();
+  const queueCutoff = new Date(nowMs - env.run.queueTimeoutMs).toISOString();
+  const leaseFallbackCutoff = new Date(nowMs - Math.max(env.run.leaseMs * 2, 60_000)).toISOString();
+  const approvalCutoff = new Date(nowMs - env.run.approvalTtlMs).toISOString();
+  const candidates = await all<Row>(
+    `SELECT * FROM runs
+     WHERE (status = 'WAITING_INPUT' AND updated_at <= ?)
+        OR (status = 'QUEUED' AND updated_at <= ?)
+        OR (status = 'RUNNING' AND ((lease_expires_at IS NOT NULL AND lease_expires_at <= ?)
+            OR (lease_expires_at IS NULL AND updated_at <= ?)))
+        OR (status = 'WAITING_APPROVAL' AND updated_at <= ?)
+     ORDER BY created_at ASC
+     LIMIT 200`,
+    waitingCutoff, queueCutoff, new Date(nowMs).toISOString(), leaseFallbackCutoff, approvalCutoff,
+  );
+  for (const runRow of candidates) {
+    try {
+      if (await expireStaleActiveRun(runRow)) expired += 1;
+    } catch (error) {
+      if (env.nodeEnv !== "test") console.error("[runtime] reap stale run failed", asString(runRow.id), error instanceof Error ? error.message : error);
+    }
+  }
+  const orphanApprovals = await all<Row>(
+    `SELECT a.id, a.run_id FROM approvals a JOIN runs r ON r.id = a.run_id
+     WHERE a.status = 'PENDING' AND r.status IN ('SUCCEEDED','FAILED','CANCELLED','TIMED_OUT')
+     ORDER BY a.created_at ASC LIMIT 200`,
+  );
+  for (const approval of orphanApprovals) {
+    await run(
+      "UPDATE approvals SET status = 'EXPIRED', decided_at = ?, reason = ? WHERE id = ? AND status = 'PENDING'",
+      now(), "运行已结束", asString(approval.id),
+    );
+  }
+  await run(
+    "DELETE FROM conversation_pending_inputs WHERE created_at <= ?",
+    new Date(nowMs - env.run.waitingInputTtlMs).toISOString(),
+  );
+  if (expired > 0) emitRuntimeChanged();
+  return { expired };
+}
+
 async function executeRun(runId: string): Promise<void> {
   if (activeRuns.has(runId)) return;
   const runRow = await getRun(runId);
   if (runRow.status !== "QUEUED") return;
   const lockKey = `wps-agent:run:${runId}`;
-  const acquired = await acquireLock(lockKey, workerId, 45_000);
+  const acquired = await acquireLock(lockKey, workerId, env.run.leaseMs);
   if (!acquired) return;
   let leaseTimer: NodeJS.Timeout | undefined;
   try {
@@ -972,17 +1138,13 @@ async function executeRun(runId: string): Promise<void> {
       started_at: now(),
       lease_owner: workerId,
       lease_epoch: Number(runRow.lease_epoch ?? 0) + 1,
-      lease_expires_at: new Date(Date.now() + 45_000).toISOString(),
+      lease_expires_at: new Date(Date.now() + env.run.leaseMs).toISOString(),
       error_code: null,
       error_message: null,
     });
     await addRunEvent(runId, "state", { status: "RUNNING", message: "开始运行" });
     emitRuntimeChanged();
-    leaseTimer = setInterval(() => {
-      void redis.expire(lockKey, 45_000).catch(() => undefined);
-      void updateRunFields(runId, { lease_expires_at: new Date(Date.now() + 45_000).toISOString() }).catch(() => undefined);
-    }, 15_000);
-    leaseTimer.unref?.();
+    leaseTimer = startRunLeaseHeartbeat(runId, lockKey);
 
     let release: ReleaseConfig;
     try {
@@ -1061,8 +1223,9 @@ async function resumeApprovedRun(approvalId: string): Promise<void> {
   if (runRow.status !== "WAITING_APPROVAL") return;
   if (activeRuns.has(runId)) return;
   const lockKey = `wps-agent:run:${runId}`;
-  const acquired = await acquireLock(lockKey, workerId, 45_000);
+  const acquired = await acquireLock(lockKey, workerId, env.run.leaseMs);
   if (!acquired) return;
+  let leaseTimer: NodeJS.Timeout | undefined;
   try {
     const pending = parsePendingState(approval.pending_state ?? runRow.pending_state);
     if (!pending) {
@@ -1095,11 +1258,12 @@ async function resumeApprovedRun(approvalId: string): Promise<void> {
       status: "RUNNING",
       lease_owner: workerId,
       lease_epoch: Number(runRow.lease_epoch ?? 0) + 1,
-      lease_expires_at: new Date(Date.now() + 45_000).toISOString(),
+      lease_expires_at: new Date(Date.now() + env.run.leaseMs).toISOString(),
       pending_state: null,
     });
     await addRunEvent(runId, "state", { status: "RUNNING", message: "审批通过，恢复执行" });
     emitRuntimeChanged();
+    leaseTimer = startRunLeaseHeartbeat(runId, lockKey);
     await updateToolExecution(pending.toolExecutionId, "EXECUTING");
     const result = pending.toolName === SKILL_RUN_TOOL_NAME && releaseForResume
       ? await executeSkillRun(pending.args, releaseForResume.skills, {
@@ -1179,6 +1343,7 @@ async function resumeApprovedRun(approvalId: string): Promise<void> {
       await finalizeFailure(runId, runRow.conversation_id, "AGENT_EXCEPTION", error instanceof Error ? error.message : String(error));
     }
   } finally {
+    clearInterval(leaseTimer);
     await releaseLock(lockKey, workerId).catch(() => undefined);
   }
 }
@@ -1188,8 +1353,9 @@ async function resumeInputRun(runId: string, messageId: string): Promise<void> {
   if (runRow.status !== "WAITING_INPUT") return;
   if (activeRuns.has(runId)) return;
   const lockKey = `wps-agent:run:${runId}`;
-  const acquired = await acquireLock(lockKey, workerId, 45_000);
+  const acquired = await acquireLock(lockKey, workerId, env.run.leaseMs);
   if (!acquired) return;
+  let leaseTimer: NodeJS.Timeout | undefined;
   try {
     const pending = parsePendingState(runRow.pending_state);
     if (!pending || pending.toolName !== ASK_USER_TOOL_NAME) {
@@ -1215,12 +1381,13 @@ async function resumeInputRun(runId: string, messageId: string): Promise<void> {
       status: "RUNNING",
       lease_owner: workerId,
       lease_epoch: Number(runRow.lease_epoch ?? 0) + 1,
-      lease_expires_at: new Date(Date.now() + 45_000).toISOString(),
+      lease_expires_at: new Date(Date.now() + env.run.leaseMs).toISOString(),
       pending_state: null,
     });
     await addRunEvent(runId, "state", { status: "RUNNING", message: "收到用户回复，继续执行" });
     await addRunEvent(runId, "input_received", { message_id: messageId, answer });
     emitRuntimeChanged();
+    leaseTimer = startRunLeaseHeartbeat(runId, lockKey);
     const result: ToolExecutionResult = {
       ok: true,
       data: { answer },
@@ -1282,6 +1449,7 @@ async function resumeInputRun(runId: string, messageId: string): Promise<void> {
       await finalizeFailure(runId, runRow.conversation_id, "AGENT_EXCEPTION", error instanceof Error ? error.message : String(error));
     }
   } finally {
+    clearInterval(leaseTimer);
     await releaseLock(lockKey, workerId).catch(() => undefined);
   }
 }
@@ -1356,11 +1524,15 @@ export async function decideApproval(input: {
     throw apiError(403, "APPROVAL_FORBIDDEN", "只有该操作的发起人可以审批");
   }
   if (asString(approval.expires_at) <= now()) {
-    await run("UPDATE approvals SET status = 'EXPIRED', decided_at = ? WHERE id = ?", now(), input.approvalId);
+    await run(
+      "UPDATE approvals SET status = 'EXPIRED', decided_at = ?, reason = ? WHERE id = ? AND status = 'PENDING'",
+      now(), "审批已过期", input.approvalId,
+    );
     const runId = asString(approval.run_id);
     const runRow = await getRun(runId);
-    await updateRunFields(runId, { status: "FAILED", finished_at: now(), error_code: "APPROVAL_EXPIRED", error_message: "审批已过期", pending_state: null });
-    await addRunEvent(runId, "state", { status: "FAILED", message: "审批已过期" });
+    if (!isFinalStatus(asString(runRow.status))) {
+      await finalizeTimedOutRun(runRow, "APPROVAL_EXPIRED", "审批已过期");
+    }
     emitRuntimeChanged();
     throw apiError(409, "APPROVAL_EXPIRED", "审批已过期，无法再处理", { run_id: runRow.id });
   }
@@ -1428,12 +1600,15 @@ async function decideApprovalFromWps(input: {
 export async function expireApprovals(): Promise<void> {
   const expired = await all<Row>("SELECT * FROM approvals WHERE status = 'PENDING' AND expires_at <= ?", now());
   for (const approval of expired) {
-    await run("UPDATE approvals SET status = 'EXPIRED', decided_at = ? WHERE id = ?", now(), asString(approval.id));
+    const approvalResult = await run(
+      "UPDATE approvals SET status = 'EXPIRED', decided_at = ?, reason = ? WHERE id = ? AND status = 'PENDING'",
+      now(), "审批超时", asString(approval.id),
+    );
+    if (Number(approvalResult.changes) === 0) continue;
     const runId = asString(approval.run_id);
     const runRow = await get<Row>("SELECT * FROM runs WHERE id = ?", runId);
     if (runRow && !isFinalStatus(asString(runRow.status))) {
-      await updateRunFields(runId, { status: "FAILED", finished_at: now(), error_code: "APPROVAL_EXPIRED", error_message: "审批超时", pending_state: null });
-      await addRunEvent(runId, "state", { status: "FAILED", message: "审批超时" });
+      await finalizeTimedOutRun(runRow, "APPROVAL_EXPIRED", "审批超时");
     }
     await audit({
       actorType: "system",
@@ -1508,6 +1683,7 @@ async function findActiveRun(conversationId: string): Promise<Row | undefined> {
     conversationId,
   );
 }
+
 
 async function createRun(input: {
   conversation: Row;
@@ -1679,7 +1855,8 @@ async function handleMessageEvent(event: NormalizedEventInput, eventId: string):
   if (!displayName && event.lookup_profile !== false) {
     scheduleWpsDisplayNameResolution({ appId, userId: actorUserId, hint: actorHint });
   }
-  const active = await findActiveRun(conversationId);
+  let active = await findActiveRun(conversationId);
+  if (active && (await expireStaleActiveRun(active))) active = undefined;
   if (attachmentOnly) {
     await run(
       "INSERT INTO conversation_pending_inputs (id, conversation_id, message_id, created_at) VALUES (?, ?, ?, ?)",
@@ -2032,11 +2209,13 @@ export function initRuntime(): void {
     emitSse("config", "config.changed", payload);
     emitRuntimeChanged();
   });
-  setInterval(() => {
-    void expireApprovals().catch((error) => {
-      if (env.nodeEnv !== "test") console.error("[runtime] expire approvals failed", error instanceof Error ? error.message : error);
+  const runReaper = () => {
+    void reapStaleRuns().catch((error) => {
+      if (env.nodeEnv !== "test") console.error("[runtime] reap stale runs failed", error instanceof Error ? error.message : error);
     });
-  }, 30_000).unref?.();
+  };
+  runReaper();
+  setInterval(runReaper, env.run.reaperIntervalMs).unref?.();
 }
 
 type TestStep = {

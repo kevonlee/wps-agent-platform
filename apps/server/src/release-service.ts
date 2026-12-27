@@ -269,10 +269,17 @@ export async function validateAgentVersion(agentId: string, versionIdOrNumber: s
   }
   if (pythonSkills.length) availableTools.add(SKILL_RUN_TOOL_NAME);
   const missingTools = allowlist.filter((name) => !availableTools.has(name));
+  const missingSkillRunOnly = missingTools.length === 1 && missingTools[0] === SKILL_RUN_TOOL_NAME;
   checks.push({
     name: "tool_allowlist",
     ok: Boolean(policy) && missingTools.length === 0,
-    message: !policy ? "工具策略不存在" : missingTools.length ? `工具不在已绑定 MCP 服务或 Python Skill 中：${missingTools.join(", ")}` : `工具白名单 ${allowlist.length} 项均可用`,
+    message: !policy
+      ? "工具策略不存在"
+      : missingSkillRunOnly
+        ? "工具白名单包含 skill_run，但当前版本未绑定 Python Skill；请取消勾选 skill_run，或绑定已审核的 Python Skill"
+        : missingTools.length
+          ? `工具不在已绑定 MCP 服务或 Python Skill 中：${missingTools.join(", ")}`
+          : `工具白名单 ${allowlist.length} 项均可用`,
   });
   const approvalRules = object(policy?.approval_rules);
   const writeTools = allowlist.filter((name) => {
